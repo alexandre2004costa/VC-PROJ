@@ -36,27 +36,28 @@ def detect_table(image):
 
     Estratégia:
     1. Converter a imagem para HSV
-    2. Criar uma máscara com os píxeis azuis
+    2. Criar uma máscara com os píxeis azuis (limites apertados para ignorar fundo)
     3. Limpar ruído com operações morfológicas
     4. Encontrar os contornos
-    5. Escolher o contorno mais provável da mesa
-       com base em área + proximidade ao centro
-    6. Aproximar esse contorno a um polígono
+    5. Escolher o contorno mais provável da mesa com base em área + proximidade ao centro
+    6. Envolver o contorno (Convex Hull) para ignorar buracos e tacos
+    7. Aproximar esse contorno a um polígono de exatamente 4 pontos
 
     Parâmetros:
     - image: imagem original lida com OpenCV
 
     Retorna:
-    - approx: polígono aproximado da mesa
+    - approx: polígono aproximado da mesa (4 pontos)
     - mask: máscara binária da segmentação azul
     """
 
     # Converter a imagem de BGR para HSV
     hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
 
-    # Intervalo de azul que representa a mesa
-    lower_blue = np.array([80, 40, 40])
-    upper_blue = np.array([140, 255, 255])
+    # Intervalo de azul que representa a mesa (limites apertados para focar apenas 
+    # no azul vibrante do pano da mesa e ignorar as zonas escuras do fundo)
+    lower_blue = np.array([90, 80, 80])
+    upper_blue = np.array([130, 255, 255])
 
     # Criar máscara binária:
     # branco onde a imagem está dentro do intervalo azul
@@ -88,7 +89,7 @@ def detect_table(image):
     cx, cy = w // 2, h // 2
 
     best_contour = None
-    best_score = 0
+    best_score = -float('inf')
 
     # Percorrer todos os contornos para escolher o melhor candidato
     for c in contours:
@@ -123,14 +124,31 @@ def detect_table(image):
     if best_contour is None:
         return None, mask
 
-    # Aproximar o contorno a um polígono com menos pontos
-    epsilon = 0.02 * cv2.arcLength(best_contour, True)
-    approx = cv2.approxPolyDP(best_contour, epsilon, True)
+    # Envolver o contorno (Convex Hull): funciona como um elástico à volta da mesa, 
+    # ignorando as reentrâncias causadas pelos buracos ou braço do jogador
+    hull = cv2.convexHull(best_contour)
 
-    # Se a aproximação tiver menos de 4 pontos,
-    # usar minAreaRect como fallback para garantir um quadrilátero
-    if len(approx) < 4:
-        rect = cv2.minAreaRect(best_contour)
+    # Aproximar o polígono forçando a procura por exatamente 4 pontos
+    # Vamos aumentar o epsilon gradualmente até o polígono ter exatamente 4 vértices
+    peri = cv2.arcLength(hull, True)
+    approx = None
+    
+    for i in range(1, 100):
+        epsilon = (i * 0.005) * peri
+        approx_temp = cv2.approxPolyDP(hull, epsilon, True)
+        
+        # Se encontramos exatamente 4 pontos, paramos a procura
+        if len(approx_temp) == 4:
+            approx = approx_temp
+            break
+        # Se reduziu para menos de 4 pontos (ex: triângulo), quebramos para não estragar mais
+        elif len(approx_temp) < 4:
+            break
+
+    # Se o ciclo acima falhar e não encontrar exatamente 4 pontos,
+    # usamos o minAreaRect como fallback para garantir um quadrilátero (retângulo envolvente)
+    if approx is None or len(approx) != 4:
+        rect = cv2.minAreaRect(hull)
         box = cv2.boxPoints(rect)
         approx = np.int32(box).reshape(-1, 1, 2)
 
@@ -257,8 +275,12 @@ def main():
     ensure_dir("output")
     ensure_dir(debug_dir)
 
-    # Ler lista de imagens
-    image_paths = load_input(input_json)
+    # Ler lista de imagens (se não encontrar o JSON, avisa e sai)
+    try:
+        image_paths = load_input(input_json)
+    except FileNotFoundError:
+        print(f"Atenção: O ficheiro {input_json} não foi encontrado. Cria-o ou ajusta o caminho.")
+        return
 
     results = []
 
