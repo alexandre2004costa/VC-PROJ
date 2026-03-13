@@ -55,9 +55,9 @@ def detect_table(image):
     hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
 
     # Intervalo de azul que representa a mesa (limites apertados para focar apenas 
-    # no azul vibrante do pano da mesa e ignorar as zonas escuras do fundo)
-    lower_blue = np.array([90, 80, 80])
-    upper_blue = np.array([130, 255, 255])
+    # no azul vibrante do pano da mesa e ignorar as zonas escuras do fundo) 
+    lower_blue = np.array([95, 140, 60])
+    upper_blue = np.array([125, 255, 255])
 
     # Criar máscara binária:
     # branco onde a imagem está dentro do intervalo azul
@@ -65,7 +65,7 @@ def detect_table(image):
     mask = cv2.inRange(hsv, lower_blue, upper_blue)
 
     # Kernel usado nas operações morfológicas
-    kernel = np.ones((7, 7), np.uint8)
+    kernel = np.ones((5, 5), np.uint8)
 
     # Fecho morfológico:
     # ajuda a fechar pequenos buracos dentro da região azul
@@ -98,7 +98,19 @@ def detect_table(image):
         area = cv2.contourArea(c)
 
         # Ignorar contornos muito pequenos
-        if area < 5000:
+        if area < 8000: 
+            continue
+
+        # Envolver o contorno (Convex Hull): funciona como um elástico à volta da mesa, 
+        # ignorando as reentrâncias causadas pelos buracos ou braço do jogador
+        hull = cv2.convexHull(c)
+        hull_area = cv2.contourArea(hull)
+        if hull_area == 0:
+            continue
+        
+        solidity = float(area) / hull_area
+
+        if solidity < 0.75:
             continue
 
         # Calcular momentos para obter o centro do contorno
@@ -114,7 +126,7 @@ def detect_table(image):
 
         # Score simples:
         # queremos contornos grandes e perto do centro
-        score = area - dist * 200
+        score = area - (dist * 100)
 
         if score > best_score:
             best_score = score
@@ -155,20 +167,93 @@ def detect_table(image):
     return approx, mask
 
 
-def draw_table(image, table_quad):
+def order_points(pts):
     """
-    Desenha o polígono detetado da mesa sobre a imagem original.
+    Ordena os 4 pontos de um polígono de forma robusta, lidando com 
+    ângulos de câmara laterais e perspetivas distorcidas.
 
-    Também desenha:
-    - os vértices do polígono
-    - o índice de cada ponto
+    A ordem final garantida é sempre:
+    [Canto Superior Esquerdo, Canto Superior Direito, Canto Inferior Direito, Canto Inferior Esquerdo]
 
     Parâmetros:
-    - image: imagem original
-    - table_quad: polígono da mesa
+    - pts: array numpy com as coordenadas (x, y) dos 4 cantos detetados.
 
     Retorna:
-    - imagem de debug com a mesa desenhada
+    - rect: array numpy com os 4 pontos ordenados.
+    """
+    rect = np.zeros((4, 2), dtype="float32")
+    
+    # 1. Ordenar todos os pontos com base na coordenada X (da esquerda para a direita)
+    xSorted = pts[np.argsort(pts[:, 0]), :]
+
+    # 2. Separar os dois pontos mais à esquerda e os dois mais à direita
+    leftMost = xSorted[:2, :]
+    rightMost = xSorted[2:, :]
+
+    # 3. Dos dois pontos da esquerda, o que tem menor Y (mais alto no ecrã) é o Topo-Esquerda
+    leftMost = leftMost[np.argsort(leftMost[:, 1]), :]
+    (tl, bl) = leftMost
+
+    # 4. Dos dois pontos da direita, o que tem menor Y é o Topo-Direita
+    rightMost = rightMost[np.argsort(rightMost[:, 1]), :]
+    (tr, br) = rightMost
+
+    # Atribuir à matriz final na ordem correta exigida pelo OpenCV
+    rect[0] = tl
+    rect[1] = tr
+    rect[2] = br
+    rect[3] = bl
+
+    return rect
+    
+
+def warp_table(image, table_quad):
+    """
+    Aplica a Transformação de Perspetiva (Vista Top-Down) na imagem original,
+    recortando e endireitando apenas a zona de jogo da mesa.
+
+    Utiliza uma dimensão estática de 1000x500 píxeis para forçar a proporção real 
+    de uma mesa de bilhar (2 para 1). 
+    
+    Parâmetros:
+    - image: imagem original colorida.
+    - table_quad: array numpy com os 4 cantos da mesa detetados.
+
+    Retorna:
+    - warped: imagem final recortada e transformada (1000x500 píxeis).
+    """
+    pts = table_quad.reshape(4, 2)
+    rect = order_points(pts)
+
+    # Em vez de calcular largura/altura com geometria do ecrã, forçamos a
+    # perspetiva a assumir a dimensão real do objeto (2:1).
+    maxWidth = 1000
+    maxHeight = 500
+
+    dst = np.array([
+        [0, 0],
+        [maxWidth - 1, 0],
+        [maxWidth - 1, maxHeight - 1],
+        [0, maxHeight - 1]], dtype="float32")
+
+    # Esta função agora vai "desfazer" a câmara sabendo que a mesa original tem de medir 1000x500
+    M = cv2.getPerspectiveTransform(rect, dst)
+    warped = cv2.warpPerspective(image, M, (maxWidth, maxHeight))
+
+    return warped
+
+
+def draw_table(image, table_quad):
+    """
+    Desenha o polígono detetado da mesa sobre a imagem original para debug visual.
+    Assinala os 4 vértices e numera-os.
+
+    Parâmetros:
+    - image: imagem original colorida.
+    - table_quad: array numpy com os 4 cantos da mesa detetados.
+
+    Retorna:
+    - debug: cópia da imagem original com a mesa desenhada.
     """
     debug = image.copy()
 
@@ -182,16 +267,7 @@ def draw_table(image, table_quad):
         # Desenhar cada ponto e respetivo índice
         for i, (x, y) in enumerate(pts):
             cv2.circle(debug, (int(x), int(y)), 6, (0, 0, 255), -1)
-            cv2.putText(
-                debug,
-                str(i),
-                (int(x) + 8, int(y) - 8),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.7,
-                (255, 255, 255),
-                2
-            )
-
+            cv2.putText(debug, str(i), (int(x) + 8, int(y) - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
     return debug
 
 
@@ -226,12 +302,6 @@ def process_image(image_path, debug_dir):
     # Detetar a mesa e obter a máscara azul
     table_quad, mask = detect_table(image)
 
-    if table_quad is None:
-        raise ValueError("Não foi possível detetar a mesa")
-
-    # Criar imagem de debug com a mesa desenhada
-    debug_image = draw_table(image, table_quad)
-
     # Obter nome base do ficheiro
     base_name = os.path.basename(image_path)
     name, ext = os.path.splitext(base_name)
@@ -239,10 +309,20 @@ def process_image(image_path, debug_dir):
     # Caminhos onde vamos guardar os outputs intermédios
     debug_path = os.path.join(debug_dir, f"{name}_table_debug{ext}")
     mask_path = os.path.join(debug_dir, f"{name}_mask.png")
+    warped_path = os.path.join(debug_dir, f"{name}_warped{ext}")
+
+    if table_quad is not None and len(table_quad) == 4:
+        debug_image = draw_table(image, table_quad)
+        warped_table = warp_table(image, table_quad)
+    else:
+        print(f"[{name}] Mesa não detetada com confiança.")
+        debug_image = image.copy()
+        warped_table = np.zeros((500, 1000, 3), dtype=np.uint8) # Fallback imagem preta nas proporções certas
 
     # Guardar imagem de debug e máscara
     cv2.imwrite(debug_path, debug_image)
     cv2.imwrite(mask_path, mask)
+    cv2.imwrite(warped_path, warped_table)
 
     # Estrutura de output final da imagem
     # Nesta fase ainda não temos deteção de bolas
@@ -279,7 +359,7 @@ def main():
     try:
         image_paths = load_input(input_json)
     except FileNotFoundError:
-        print(f"Atenção: O ficheiro {input_json} não foi encontrado. Cria-o ou ajusta o caminho.")
+        print(f"Atenção: O ficheiro {input_json} não foi encontrado.")
         return
 
     results = []
