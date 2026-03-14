@@ -271,68 +271,161 @@ def draw_table(image, table_quad):
     return debug
 
 
+def order_corners(pts):
+    """
+    Ensures corners are always in order:
+    [top-left, top-right, bottom-right, bottom-left]
+    """
+    pts = np.array(pts, dtype="float32")
+    pts = pts.reshape(-1, 2)  # ← flattens (4,1,2) → (4,2)
+
+    rect = np.zeros((4, 2), dtype="float32")
+
+    # Top-left has smallest x+y, bottom-right has largest x+y
+    s = pts.sum(axis=1)
+    rect[0] = pts[np.argmin(s)]  # top-left
+    rect[2] = pts[np.argmax(s)]  # bottom-right
+
+    # Top-right has smallest x-y, bottom-left has largest x-y
+    diff = pts[:, 0] - pts[:, 1]  # shape (4,) guaranteed
+    rect[1] = pts[np.argmin(diff)]  # top-right
+    rect[3] = pts[np.argmax(diff)]  # bottom-left
+
+    return rect
+
+
+def detect_balls(image, table_quad, debug_dir, name, ext):
+    """
+    Detects pool balls in the ORIGINAL image, but only inside the table boundary.
+    
+    Steps:
+    1. Create a mask from the table quadrilateral
+    2. Mask out the blue felt inside the table
+    3. Find circular contours
+    4. Filter by size, circularity and aspect ratio
+    
+    Parameters:
+    - image: original BGR image
+    - table_quad: 4 corner points of the table [[x,y], ...]
+    - debug_dir: folder to save debug outputs
+    - name: base filename
+    - ext: file extension
+    
+    Returns:
+    - list of dicts: [{x, y, w, h, cx, cy}, ...]
+    """
+
+    debug_image = image.copy()
+    h, w = image.shape[:2]
+
+    # --- Step 1: Create a mask for the table area only ---
+    table_mask = np.zeros((h, w), dtype=np.uint8)
+    #pts = order_corners(table_quad).astype(np.int32)
+    pts = table_quad.reshape(-1, 2).astype(np.int32)
+    cv2.fillPoly(table_mask, [pts], 255)
+
+    # --- Step 2: Mask out the blue felt ---
+    hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+
+    lower_blue = np.array([90, 50, 50])
+    upper_blue = np.array([130, 255, 255])
+    blue_mask = cv2.inRange(hsv, lower_blue, upper_blue)
+
+    # non-blue inside table = potential balls
+    non_blue = cv2.bitwise_not(blue_mask)
+    ball_mask = cv2.bitwise_and(non_blue, non_blue, mask=table_mask)
+
+    # Also remove very dark regions (table rails/border)
+    lower_dark = np.array([0, 0, 0])
+    upper_dark = np.array([180, 255, 40])
+    dark_mask = cv2.inRange(hsv, lower_dark, upper_dark)
+    ball_mask = cv2.bitwise_and(ball_mask, cv2.bitwise_not(dark_mask))
+
+    # --- Step 3: Clean up the mask ---
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    ball_mask = cv2.morphologyEx(ball_mask, cv2.MORPH_OPEN, kernel)
+    ball_mask = cv2.morphologyEx(ball_mask, cv2.MORPH_CLOSE, kernel)
+
+    # --- Step 4: Find contours ---
+    contours, _ = cv2.findContours(ball_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+    balls = []
+
+    for cnt in contours:
+        area = cv2.contourArea(cnt)
+        if area < 200 or area > 5000:
+            continue
+
+        perimeter = cv2.arcLength(cnt, True)
+        if perimeter == 0:
+            continue
+
+        circularity = (4 * np.pi * area) / (perimeter ** 2)
+        if circularity < 0.55:
+            continue
+
+        x, y, bw, bh = cv2.boundingRect(cnt)
+        aspect_ratio = bw / bh
+        if aspect_ratio < 0.6 or aspect_ratio > 1.4:
+            continue
+
+        cx, cy = x + bw // 2, y + bh // 2
+
+        balls.append({
+            "x": int(x), "y": int(y),
+            "w": int(bw), "h": int(bh),
+            "cx": int(cx), "cy": int(cy)
+        })
+
+        cv2.rectangle(debug_image, (x, y), (x + bw, y + bh), (0, 255, 0), 2)
+        cv2.circle(debug_image, (cx, cy), 3, (0, 0, 255), -1)
+        cv2.putText(debug_image, f"{len(balls)}", (x, y - 5),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1)
+
+    # Draw table boundary for reference
+    cv2.polylines(debug_image, [pts], True, (255, 0, 0), 2)
+
+    # Save debug outputs
+    cv2.imwrite(os.path.join(debug_dir, f"{name}_balls_debug{ext}"), debug_image)
+    cv2.imwrite(os.path.join(debug_dir, f"{name}_ball_mask.png"), ball_mask)
+
+    print(f"[{name}] Detected {len(balls)} balls")
+    return balls
+
+
 def process_image(image_path, debug_dir):
-    """
-    Processa uma imagem individual.
-
-    Passos:
-    1. Ler a imagem
-    2. Detetar a mesa
-    3. Criar imagem de debug com a mesa desenhada
-    4. Guardar a máscara e a imagem de debug
-    5. Preparar a estrutura de output
-
-    Para já, ainda não são detetadas bolas.
-    Por isso, o resultado devolve num_balls = 0 e balls = [].
-
-    Parâmetros:
-    - image_path: caminho da imagem a processar
-    - debug_dir: pasta onde guardar outputs de debug
-
-    Retorna:
-    - dicionário com o resultado da imagem
-    """
-
-    # Ler imagem do disco
     image = cv2.imread(image_path)
-
     if image is None:
         raise ValueError(f"Erro a carregar imagem: {image_path}")
 
-    # Detetar a mesa e obter a máscara azul
     table_quad, mask = detect_table(image)
 
-    # Obter nome base do ficheiro
     base_name = os.path.basename(image_path)
     name, ext = os.path.splitext(base_name)
 
-    # Caminhos onde vamos guardar os outputs intermédios
-    debug_path = os.path.join(debug_dir, f"{name}_table_debug{ext}")
-    mask_path = os.path.join(debug_dir, f"{name}_mask.png")
+    debug_path  = os.path.join(debug_dir, f"{name}_table_debug{ext}")
+    mask_path   = os.path.join(debug_dir, f"{name}_mask.png")
     warped_path = os.path.join(debug_dir, f"{name}_warped{ext}")
 
     if table_quad is not None and len(table_quad) == 4:
-        debug_image = draw_table(image, table_quad)
+        debug_image  = draw_table(image, table_quad)
         warped_table = warp_table(image, table_quad)
+        balls = detect_balls(image, table_quad, debug_dir, name, ext)
     else:
         print(f"[{name}] Mesa não detetada com confiança.")
-        debug_image = image.copy()
-        warped_table = np.zeros((500, 1000, 3), dtype=np.uint8) # Fallback imagem preta nas proporções certas
+        debug_image  = image.copy()
+        warped_table = np.zeros((500, 1000, 3), dtype=np.uint8)
+        balls        = []
 
-    # Guardar imagem de debug e máscara
     cv2.imwrite(debug_path, debug_image)
     cv2.imwrite(mask_path, mask)
     cv2.imwrite(warped_path, warped_table)
 
-    # Estrutura de output final da imagem
-    # Nesta fase ainda não temos deteção de bolas
-    result = {
+    return {
         "image_path": image_path,
-        "num_balls": 0,
-        "balls": []
+        "num_balls":  len(balls),
+        "balls":      balls
     }
-
-    return result
 
 
 def main():
