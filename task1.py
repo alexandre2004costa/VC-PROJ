@@ -270,87 +270,32 @@ def draw_table(image, table_quad):
             cv2.putText(debug, str(i), (int(x) + 8, int(y) - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
     return debug
 
-
-def order_corners(pts):
+def detect_dark_balls(image, table_mask, hsv, pts):
     """
-    Ensures corners are always in order:
-    [top-left, top-right, bottom-right, bottom-left]
+    Separate pass specifically for the black ball (and very dark balls).
+    Looks for dark circular blobs inside the table that were
+    removed by the dark mask in the main pass.
     """
-    pts = np.array(pts, dtype="float32")
-    pts = pts.reshape(-1, 2)  # ← flattens (4,1,2) → (4,2)
+    # Isolate dark regions inside table only
+    lower_dark = np.array([0,   0,  0])
+    upper_dark = np.array([180, 255, 60])  # V<60 = dark
+    dark_blob_mask = cv2.inRange(hsv, lower_dark, upper_dark)
+    dark_blob_mask = cv2.bitwise_and(dark_blob_mask, dark_blob_mask, mask=table_mask)
 
-    rect = np.zeros((4, 2), dtype="float32")
+    # Remove the table rails (very thin dark border) using erosion
+    # Rails are at the edges of the table mask — erode to remove them
+    eroded_table = cv2.erode(table_mask, 
+                             cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (20, 20)))
+    dark_blob_mask = cv2.bitwise_and(dark_blob_mask, dark_blob_mask, mask=eroded_table)
 
-    # Top-left has smallest x+y, bottom-right has largest x+y
-    s = pts.sum(axis=1)
-    rect[0] = pts[np.argmin(s)]  # top-left
-    rect[2] = pts[np.argmax(s)]  # bottom-right
-
-    # Top-right has smallest x-y, bottom-left has largest x-y
-    diff = pts[:, 0] - pts[:, 1]  # shape (4,) guaranteed
-    rect[1] = pts[np.argmin(diff)]  # top-right
-    rect[3] = pts[np.argmax(diff)]  # bottom-left
-
-    return rect
-
-
-def detect_balls(image, table_quad, debug_dir, name, ext):
-    """
-    Detects pool balls in the ORIGINAL image, but only inside the table boundary.
-    
-    Steps:
-    1. Create a mask from the table quadrilateral
-    2. Mask out the blue felt inside the table
-    3. Find circular contours
-    4. Filter by size, circularity and aspect ratio
-    
-    Parameters:
-    - image: original BGR image
-    - table_quad: 4 corner points of the table [[x,y], ...]
-    - debug_dir: folder to save debug outputs
-    - name: base filename
-    - ext: file extension
-    
-    Returns:
-    - list of dicts: [{x, y, w, h, cx, cy}, ...]
-    """
-
-    debug_image = image.copy()
-    h, w = image.shape[:2]
-
-    # --- Step 1: Create a mask for the table area only ---
-    table_mask = np.zeros((h, w), dtype=np.uint8)
-    #pts = order_corners(table_quad).astype(np.int32)
-    pts = table_quad.reshape(-1, 2).astype(np.int32)
-    cv2.fillPoly(table_mask, [pts], 255)
-
-    # --- Step 2: Mask out the blue felt ---
-    hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
-
-    lower_blue = np.array([90, 50, 50])
-    upper_blue = np.array([130, 255, 255])
-    blue_mask = cv2.inRange(hsv, lower_blue, upper_blue)
-
-    # non-blue inside table = potential balls
-    non_blue = cv2.bitwise_not(blue_mask)
-    ball_mask = cv2.bitwise_and(non_blue, non_blue, mask=table_mask)
-
-    # Also remove very dark regions (table rails/border)
-    lower_dark = np.array([0, 0, 0])
-    upper_dark = np.array([180, 255, 40])
-    dark_mask = cv2.inRange(hsv, lower_dark, upper_dark)
-    ball_mask = cv2.bitwise_and(ball_mask, cv2.bitwise_not(dark_mask))
-
-    # --- Step 3: Clean up the mask ---
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-    ball_mask = cv2.morphologyEx(ball_mask, cv2.MORPH_OPEN, kernel)
-    ball_mask = cv2.morphologyEx(ball_mask, cv2.MORPH_CLOSE, kernel)
+    dark_blob_mask = cv2.morphologyEx(dark_blob_mask, cv2.MORPH_OPEN, kernel)
+    dark_blob_mask = cv2.morphologyEx(dark_blob_mask, cv2.MORPH_CLOSE, kernel)
 
-    # --- Step 4: Find contours ---
-    contours, _ = cv2.findContours(ball_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    contours, _ = cv2.findContours(dark_blob_mask, cv2.RETR_EXTERNAL, 
+                                   cv2.CHAIN_APPROX_SIMPLE)
 
-    balls = []
-
+    dark_balls = []
     for cnt in contours:
         area = cv2.contourArea(cnt)
         if area < 200 or area > 5000:
@@ -361,7 +306,7 @@ def detect_balls(image, table_quad, debug_dir, name, ext):
             continue
 
         circularity = (4 * np.pi * area) / (perimeter ** 2)
-        if circularity < 0.55:
+        if circularity < 0.45:
             continue
 
         x, y, bw, bh = cv2.boundingRect(cnt)
@@ -369,29 +314,113 @@ def detect_balls(image, table_quad, debug_dir, name, ext):
         if aspect_ratio < 0.6 or aspect_ratio > 1.4:
             continue
 
+        dark_balls.append((x, y, bw, bh))
+
+    return dark_balls
+
+def detect_balls(image, table_quad, debug_dir, name, ext):
+
+    name = name[:name.rfind('.')]
+    debug_image = image.copy()
+    h, w = image.shape[:2]
+
+    # --- Step 1: Table mask ---
+    table_mask = np.zeros((h, w), dtype=np.uint8)
+    pts = table_quad.reshape(-1, 2).astype(np.int32)
+    cv2.fillPoly(table_mask, [pts], 255)
+
+    hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+
+    # --- Step 2: Sample felt color adaptively ---
+    M = cv2.moments(pts.reshape(-1, 1, 2))
+    cx_table = int(M["m10"] / M["m00"])
+    cy_table = int(M["m01"] / M["m00"])
+    patch = hsv[cy_table-15:cy_table+15, cx_table-15:cx_table+15]
+    felt_h = float(np.median(patch[:,:,0]))
+    felt_s = float(np.median(patch[:,:,1]))
+    felt_v = float(np.median(patch[:,:,2]))
+
+    lower_felt = np.array([max(0,   felt_h - 8),
+                           max(0,   felt_s - 40),
+                           max(0,   felt_v - 50)])
+    upper_felt = np.array([min(180, felt_h + 8), 255, 255])
+
+    blue_mask = cv2.inRange(hsv, lower_felt, upper_felt)
+    non_blue  = cv2.bitwise_not(blue_mask)
+    ball_mask = cv2.bitwise_and(non_blue, non_blue, mask=table_mask)
+
+    # Tight dark removal — just rails, not the black ball
+    lower_dark = np.array([0,   0,  0])
+    upper_dark = np.array([180, 60, 25])
+    dark_mask  = cv2.inRange(hsv, lower_dark, upper_dark)
+    ball_mask  = cv2.bitwise_and(ball_mask, cv2.bitwise_not(dark_mask))
+
+    # --- Step 3: Clean up ---
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    ball_mask = cv2.morphologyEx(ball_mask, cv2.MORPH_OPEN, kernel)
+    ball_mask = cv2.morphologyEx(ball_mask, cv2.MORPH_CLOSE, kernel)
+
+    # --- Step 4: Main contour detection ---
+    contours, _ = cv2.findContours(ball_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+    balls = []
+    for cnt in contours:
+        area = cv2.contourArea(cnt)
+        if area < 150 or area > 8000:
+            continue
+
+        perimeter = cv2.arcLength(cnt, True)
+        if perimeter == 0:
+            continue
+
+        x, y, bw, bh = cv2.boundingRect(cnt)
+
+        # Primary filter: minimum real-world size
+        # A ball must be at least 12px tall even on angled shots
+        if bh < 12 or bw < 12:
+            continue
+
+        # Circularity: very relaxed for angled shots
+        circularity = (4 * np.pi * area) / (perimeter ** 2)
+        if circularity < 0.35:
+            continue
+
+        # Aspect ratio: allow elongation but reject truly flat shapes
+        aspect_ratio = bw / bh
+        if aspect_ratio > 4.0 or aspect_ratio < 0.25:
+            continue
+
         cx, cy = x + bw // 2, y + bh // 2
-
-        balls.append({
-            "x": int(x), "y": int(y),
-            "w": int(bw), "h": int(bh),
-            "cx": int(cx), "cy": int(cy)
-        })
-
-        cv2.rectangle(debug_image, (x, y), (x + bw, y + bh), (0, 255, 0), 2)
+        balls.append({"x": int(x), "y": int(y), "w": int(bw), "h": int(bh),
+                    "cx": int(cx), "cy": int(cy)})
+        cv2.rectangle(debug_image, (x, y), (x+bw, y+bh), (0, 255, 0), 2)
         cv2.circle(debug_image, (cx, cy), 3, (0, 0, 255), -1)
-        cv2.putText(debug_image, f"{len(balls)}", (x, y - 5),
+        cv2.putText(debug_image, f"{len(balls)}", (x, y-5),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1)
 
-    # Draw table boundary for reference
-    cv2.polylines(debug_image, [pts], True, (255, 0, 0), 2)
+    # --- Step 5: Second pass for black ball ---
+    dark_balls = detect_dark_balls(image, table_mask, hsv, pts)
+    for (x, y, bw, bh) in dark_balls:
+        # Avoid duplicates — skip if already detected nearby
+        cx, cy = x + bw // 2, y + bh // 2
+        already_found = any(
+            abs(b["cx"] - cx) < 20 and abs(b["cy"] - cy) < 20
+            for b in balls
+        )
+        if not already_found:
+            balls.append({"x": int(x), "y": int(y), "w": int(bw), "h": int(bh),
+                          "cx": int(cx), "cy": int(cy)})
+            cv2.rectangle(debug_image, (x, y), (x+bw, y+bh), (0, 165, 255), 2)  # orange = dark pass
+            cv2.circle(debug_image, (cx, cy), 3, (0, 0, 255), -1)
+            cv2.putText(debug_image, f"{len(balls)}", (x, y-5),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 165, 255), 1)
 
-    # Save debug outputs
-    cv2.imwrite(os.path.join(debug_dir, f"{name}_balls_debug{ext}"), debug_image)
+    cv2.polylines(debug_image, [pts], True, (255, 0, 0), 2)
     cv2.imwrite(os.path.join(debug_dir, f"{name}_ball_mask.png"), ball_mask)
+    cv2.imwrite(os.path.join(debug_dir, f"{name}_balls_debug{ext}"), debug_image)
 
     print(f"[{name}] Detected {len(balls)} balls")
     return balls
-
 
 def process_image(image_path, debug_dir):
     image = cv2.imread(image_path)
@@ -403,9 +432,9 @@ def process_image(image_path, debug_dir):
     base_name = os.path.basename(image_path)
     name, ext = os.path.splitext(base_name)
 
-    debug_path  = os.path.join(debug_dir, f"{name}_table_debug{ext}")
-    mask_path   = os.path.join(debug_dir, f"{name}_mask.png")
-    warped_path = os.path.join(debug_dir, f"{name}_warped{ext}")
+    debug_path  = os.path.join(debug_dir, f"{name[:name.rfind('.')]}_table_debug{ext}")
+    mask_path   = os.path.join(debug_dir, f"{name[:name.rfind('.')]}_mask.png")
+    warped_path = os.path.join(debug_dir, f"{name[:name.rfind('.')]}_warped{ext}")
 
     if table_quad is not None and len(table_quad) == 4:
         debug_image  = draw_table(image, table_quad)
@@ -417,7 +446,7 @@ def process_image(image_path, debug_dir):
         warped_table = np.zeros((500, 1000, 3), dtype=np.uint8)
         balls        = []
 
-    cv2.imwrite(debug_path, debug_image)
+    #cv2.imwrite(debug_path, debug_image)
     cv2.imwrite(mask_path, mask)
     cv2.imwrite(warped_path, warped_table)
 
