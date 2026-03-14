@@ -270,6 +270,32 @@ def draw_table(image, table_quad):
             cv2.putText(debug, str(i), (int(x) + 8, int(y) - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
     return debug
 
+def estimate_ball_size_range(table_quad):
+    """
+    Balls closer to the camera (bottom of table) appear larger.
+    Balls further away (top of table) appear smaller.
+    Estimate min/max expected ball area from the table quad shape.
+    """
+    pts = table_quad.reshape(-1, 2).astype(np.float32)
+
+    # Top edge (far from camera) — smaller balls
+    top_width = np.linalg.norm(pts[1] - pts[0])
+    # Bottom edge (close to camera) — larger balls  
+    bot_width = np.linalg.norm(pts[2] - pts[3])
+
+    # A ball is roughly 1/18th of the table width (standard pool table)
+    ball_top = (top_width / 18)
+    ball_bot = (bot_width / 18)
+
+    # Convert diameter to area range with tolerance
+    area_min = np.pi * (ball_top / 2 * 0.5) ** 2   # 50% smaller than expected
+    area_max = np.pi * (ball_bot / 2 * 1.5) ** 2.5   # 50% larger than expected
+
+    print(f"Expected ball diameter: {ball_top:.0f}px (far) to {ball_bot:.0f}px (near)")
+    print(f"Area range: {area_min:.0f} to {area_max:.0f}")
+
+    return area_min, area_max
+
 def detect_dark_balls(image, table_mask, hsv, pts):
     """
     Separate pass specifically for the black ball (and very dark balls).
@@ -363,10 +389,11 @@ def detect_balls(image, table_quad, debug_dir, name, ext):
     # --- Step 4: Main contour detection ---
     contours, _ = cv2.findContours(ball_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
+    area_min, area_max = estimate_ball_size_range(table_quad)
     balls = []
     for cnt in contours:
         area = cv2.contourArea(cnt)
-        if area < 150 or area > 8000:
+        if area < area_min or area > area_max:
             continue
 
         perimeter = cv2.arcLength(cnt, True)
