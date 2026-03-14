@@ -1,7 +1,5 @@
 venv
 output
 /development_set
-/eval_output
-/new
 /original_images
 __pycache__
