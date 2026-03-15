@@ -1,13 +1,17 @@
 """
 Ball Detection Parameter Tuner
 ================================
-Interactively adjust detection parameters using OpenCV trackbars.
+Three windows:
+  1. Result viewer  — shows mask / result / contours view
+  2. Mask params    — controls felt masking and morphology
+  3. Contour params — controls contour filtering (circularity, area, aspect ratio)
+
 Press:
   Q      - quit
-  S      - save current parameters to params.txt
+  S      - save all parameters to tuned_params.json
   N      - next image
   P      - previous image
-  M      - toggle between showing MASK and RESULT overlay
+  V      - cycle view: RESULT → MASK → CONTOURS (all blobs before filtering)
 """
 
 import cv2
@@ -18,181 +22,280 @@ import json
 from table import detect_table
 from ball import get_expected_ball_area
 
-# ── Parameters with defaults ──────────────────────────────────────────────────
-PARAMS = {
-    # Felt HSV range (adaptive offset from sampled felt color)
-    "felt_h_margin":  8,     # ± hue margin around felt color
-    "felt_s_margin":  40,    # saturation margin below felt
-    "felt_v_margin":  50,    # value margin below felt
+# ── View modes ────────────────────────────────────────────────────────────────
+VIEW_RESULT   = 0   # final detections on original image
+VIEW_MASK     = 1   # binary ball mask after felt/dark removal
+VIEW_CONTOURS = 2   # all contours before filtering, color coded by rejection reason
+VIEW_LABELS   = ["RESULT", "MASK", "CONTOURS (pre-filter)"]
 
-    # Dark mask (removes rails/shadows)
-    "dark_s_max":     60,    # max saturation for "dark"
-    "dark_v_max":     25,    # max value for "dark" (raise to include black ball region)
 
-    # Morphology
-    "erode_table":    15,    # kernel size to erode table mask (removes rail border)
-    "morph_kernel":   5,     # open/close kernel size
 
-    # Contour filters
-    "area_min_pct":   40,    # % of expected area (minimum)
-    "area_max_pct":   250,   # % of expected area (maximum)
-    "circularity_min":35,    # minimum circularity * 100 (0.35 → 35)
-    "aspect_min":     25,    # minimum aspect ratio * 100 (0.25 → 25)
-    "aspect_max":     400,   # maximum aspect ratio * 100 (4.0 → 400)
+def resize_for_display(img, max_w=1280):
+    h, w = img.shape[:2]
+    if w > max_w:
+        scale = max_w / w
+        img   = cv2.resize(img, (max_w, int(h * scale)))
+    return img
+
+
+def put_text(img, text, pos, scale=0.55, thickness=1):
+    """White text with black outline for readability on any background."""
+    cv2.putText(img, text, pos, cv2.FONT_HERSHEY_SIMPLEX, scale, (255,255,255), thickness+1)
+    cv2.putText(img, text, pos, cv2.FONT_HERSHEY_SIMPLEX, scale, (0,0,0),       thickness)
+
+
+# ── Default parameter values ──────────────────────────────────────────────────
+MASK_DEFAULTS = {
+    "felt_h_margin": 8,
+    "felt_s_margin": 40,
+    "felt_v_margin": 50,
+    "dark_s_max":    60,
+    "dark_v_max":    25,
+    "erode_table":   15,
+    "morph_kernel":  5,
 }
 
-# ── State ─────────────────────────────────────────────────────────────────────
+CONTOUR_DEFAULTS = {
+    "area_min_pct":    40,   # stored as int, real = /100
+    "area_max_pct":    250,  # stored as int, real = /100
+    "circularity_min": 35,   # stored as int, real = /100
+    "aspect_min":      25,   # stored as int, real = /100
+    "aspect_max":      400,  # stored as int, real = /100
+    "min_abs_area":    30,   # absolute pixel area floor
+}
+
+# ── Global state ──────────────────────────────────────────────────────────────
 state = {
-    "show_mask":    False,
-    "image_idx":    0,
-    "image":        None,
-    "table_quad":   None,
-    "images":       [],
-    "window":       "Ball Detection Tuner",
-    "ctrl_window":  "Parameters",
+    "view":        VIEW_RESULT,
+    "image_idx":   0,
+    "image":       None,
+    "table_quad":  None,
+    "images":      [],
+    # window names
+    "win_view":    "[ Viewer ]  V=cycle view  N/P=image  S=save  Q=quit",
+    "win_mask":    "Mask Parameters",
+    "win_contour": "Contour Filter Parameters",
 }
 
 
-def get_params_from_trackbars():
-    w = state["ctrl_window"]
+# ── Read all trackbar values ──────────────────────────────────────────────────
+def get_mask_params():
+    w = state["win_mask"]
     return {
-        "felt_h_margin":   cv2.getTrackbarPos("felt_h_margin",  w),
-        "felt_s_margin":   cv2.getTrackbarPos("felt_s_margin",  w),
-        "felt_v_margin":   cv2.getTrackbarPos("felt_v_margin",  w),
-        "dark_s_max":      cv2.getTrackbarPos("dark_s_max",     w),
-        "dark_v_max":      cv2.getTrackbarPos("dark_v_max",     w),
-        "erode_table":     cv2.getTrackbarPos("erode_table",    w),
-        "morph_kernel":    cv2.getTrackbarPos("morph_kernel",   w),
-        "area_min_pct":    cv2.getTrackbarPos("area_min_pct",   w),
-        "area_max_pct":    cv2.getTrackbarPos("area_max_pct",   w),
-        "circularity_min": cv2.getTrackbarPos("circ_min",       w),
-        "aspect_min":      cv2.getTrackbarPos("aspect_min",     w),
-        "aspect_max":      cv2.getTrackbarPos("aspect_max",     w),
+        "felt_h_margin": cv2.getTrackbarPos("felt_h_margin", w),
+        "felt_s_margin": cv2.getTrackbarPos("felt_s_margin", w),
+        "felt_v_margin": cv2.getTrackbarPos("felt_v_margin", w),
+        "dark_s_max":    cv2.getTrackbarPos("dark_s_max",    w),
+        "dark_v_max":    cv2.getTrackbarPos("dark_v_max",    w),
+        "erode_table":   cv2.getTrackbarPos("erode_table",   w),
+        "morph_kernel":  cv2.getTrackbarPos("morph_kernel",  w),
+    }
+
+def get_contour_params():
+    w = state["win_contour"]
+    return {
+        "area_min_pct":    cv2.getTrackbarPos("area_min_pct",    w),
+        "area_max_pct":    cv2.getTrackbarPos("area_max_pct",    w),
+        "circularity_min": cv2.getTrackbarPos("circ_min",        w),
+        "aspect_min":      cv2.getTrackbarPos("aspect_min",      w),
+        "aspect_max":      cv2.getTrackbarPos("aspect_max",      w),
+        "min_abs_area":    cv2.getTrackbarPos("min_abs_area",    w),
     }
 
 
-def run_detection(image, table_quad, p):
-    """Run detection with given parameters, return (mask, result_image, ball_count)."""
-    debug_image = image.copy()
+# ── Stage 1: build the binary ball mask ───────────────────────────────────────
+def build_mask(image, table_quad, mp):
     h, w = image.shape[:2]
+    pts  = table_quad.reshape(-1, 2).astype(np.int32)
 
-    # Table mask
     table_mask = np.zeros((h, w), dtype=np.uint8)
-    pts = table_quad.reshape(-1, 2).astype(np.int32)
     cv2.fillPoly(table_mask, [pts], 255)
 
-    k_size = max(3, p["erode_table"] | 1)  # must be odd and >= 3
+    k_size           = max(3, mp["erode_table"] | 1)
     erode_kernel     = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_size, k_size))
     table_mask_inner = cv2.erode(table_mask, erode_kernel)
 
     hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
 
-    # Sample felt color from table center
     M = cv2.moments(pts.reshape(-1, 1, 2))
     if M["m00"] == 0:
-        return np.zeros((h, w), dtype=np.uint8), debug_image, 0
-    cx_table = int(M["m10"] / M["m00"])
-    cy_table = int(M["m01"] / M["m00"])
-    patch  = hsv[max(0,cy_table-15):cy_table+15, max(0,cx_table-15):cx_table+15]
+        return np.zeros((h, w), dtype=np.uint8), hsv, pts, 0, 0, 0
+    cx_t = int(M["m10"] / M["m00"])
+    cy_t = int(M["m01"] / M["m00"])
+    patch  = hsv[max(0, cy_t-15):cy_t+15, max(0, cx_t-15):cx_t+15]
     felt_h = float(np.median(patch[:,:,0]))
     felt_s = float(np.median(patch[:,:,1]))
     felt_v = float(np.median(patch[:,:,2]))
 
-    lower_felt = np.array([max(0,   felt_h - p["felt_h_margin"]),
-                           max(0,   felt_s - p["felt_s_margin"]),
-                           max(0,   felt_v - p["felt_v_margin"])])
-    upper_felt = np.array([min(180, felt_h + p["felt_h_margin"]), 255, 255])
+    lower_felt = np.array([max(0,   felt_h - mp["felt_h_margin"]),
+                           max(0,   felt_s - mp["felt_s_margin"]),
+                           max(0,   felt_v - mp["felt_v_margin"])])
+    upper_felt = np.array([min(180, felt_h + mp["felt_h_margin"]), 255, 255])
 
     blue_mask = cv2.inRange(hsv, lower_felt, upper_felt)
     non_blue  = cv2.bitwise_not(blue_mask)
     ball_mask = cv2.bitwise_and(non_blue, non_blue, mask=table_mask_inner)
 
     lower_dark = np.array([0, 0, 0])
-    upper_dark = np.array([180, p["dark_s_max"], p["dark_v_max"]])
+    upper_dark = np.array([180, mp["dark_s_max"], mp["dark_v_max"]])
     dark_mask  = cv2.inRange(hsv, lower_dark, upper_dark)
     ball_mask  = cv2.bitwise_and(ball_mask, cv2.bitwise_not(dark_mask))
 
-    mk = max(3, p["morph_kernel"] | 1)
-    kernel    = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (mk, mk))
+    mk     = max(3, mp["morph_kernel"] | 1)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (mk, mk))
     ball_mask = cv2.morphologyEx(ball_mask, cv2.MORPH_OPEN,  kernel)
     ball_mask = cv2.morphologyEx(ball_mask, cv2.MORPH_CLOSE, kernel)
 
+    return ball_mask, hsv, pts, felt_h, felt_s, felt_v
+
+
+# ── Stage 2: filter contours ──────────────────────────────────────────────────
+def filter_contours(ball_mask, table_quad, cp):
+    """
+    Returns:
+      accepted  — list of (x,y,w,h,cx,cy,expected_diam)
+      rejected  — list of (x,y,w,h, reason_string)
+    """
     contours, _ = cv2.findContours(ball_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
-    circ_threshold = p["circularity_min"] / 100.0
-    aspect_min     = p["aspect_min"]      / 100.0
-    aspect_max     = p["aspect_max"]      / 100.0
+    circ_min   = cp["circularity_min"] / 100.0
+    ar_min     = cp["aspect_min"]      / 100.0
+    ar_max     = cp["aspect_max"]      / 100.0
 
-    balls = []
+    accepted, rejected = [], []
+
     for cnt in contours:
         area = cv2.contourArea(cnt)
-        if area < 30:
+        x, y, bw, bh = cv2.boundingRect(cnt)
+
+        # Absolute floor
+        if area < cp["min_abs_area"]:
+            rejected.append((x, y, bw, bh, "tiny"))
             continue
+
         perimeter = cv2.arcLength(cnt, True)
         if perimeter == 0:
+            rejected.append((x, y, bw, bh, "no perimeter"))
             continue
+
         circularity = (4 * np.pi * area) / (perimeter ** 2)
-        if circularity < circ_threshold:
+        if circularity < circ_min:
+            rejected.append((x, y, bw, bh, f"circ={circularity:.2f}"))
             continue
-        x, y, bw, bh = cv2.boundingRect(cnt)
+
         ar = bw / bh if bh > 0 else 0
-        if ar < aspect_min or ar > aspect_max:
+        if ar < ar_min or ar > ar_max:
+            rejected.append((x, y, bw, bh, f"ar={ar:.2f}"))
             continue
 
         bcx, bcy = x + bw // 2, y + bh // 2
         expected_area, expected_diam = get_expected_ball_area(bcx, bcy, table_quad)
-        area_min = expected_area * (p["area_min_pct"] / 100.0)
-        area_max = expected_area * (p["area_max_pct"] / 100.0)
+        area_min_thresh = expected_area * (cp["area_min_pct"] / 100.0)
+        area_max_thresh = expected_area * (cp["area_max_pct"] / 100.0)
 
-        if not (area_min <= area <= area_max):
+        if area < area_min_thresh:
+            rejected.append((x, y, bw, bh, f"area small {area:.0f}<{area_min_thresh:.0f}"))
+            continue
+        if area > area_max_thresh:
+            rejected.append((x, y, bw, bh, f"area large {area:.0f}>{area_max_thresh:.0f}"))
             continue
 
-        balls.append((x, y, bw, bh, bcx, bcy, expected_diam))
+        accepted.append((x, y, bw, bh, bcx, bcy, expected_diam))
 
-    for (x, y, bw, bh, bcx, bcy, expected_diam) in balls:
-        cv2.rectangle(debug_image, (x, y), (x+bw, y+bh), (0, 255, 0), 2)
-        cv2.circle(debug_image, (bcx, bcy), int(expected_diam / 2), (255, 255, 0), 1)
+    return accepted, rejected
 
-    # Draw table boundary
-    cv2.polylines(debug_image, [pts], True, (255, 0, 0), 2)
 
-    # Stats overlay
-    lines = [
-        f"Balls detected: {len(balls)}",
+# ── Build the three possible display images ────────────────────────────────────
+def build_displays(image, table_quad, mp, cp):
+    ball_mask, hsv, pts, felt_h, felt_s, felt_v = build_mask(image, table_quad, mp)
+    accepted, rejected = filter_contours(ball_mask, table_quad, cp)
+
+    # ── VIEW_RESULT ────────────────────────────────────────────────────────────
+    result_img = image.copy()
+    for (x, y, bw, bh, bcx, bcy, exp_diam) in accepted:
+        cv2.rectangle(result_img, (x, y), (x+bw, y+bh), (0, 255, 0), 2)
+        cv2.circle(result_img, (bcx, bcy), max(1, int(exp_diam/2)), (255,255,0), 1)
+        put_text(result_img, str(len([b for b in accepted if b[4] <= bcx])),
+                 (x, y-5), scale=0.45)
+    cv2.polylines(result_img, [pts], True, (255, 0, 0), 2)
+    # Info overlay
+    lines_r = [
+        f"VIEW: RESULT  |  Balls detected: {len(accepted)}",
         f"Felt HSV: H={felt_h:.0f} S={felt_s:.0f} V={felt_v:.0f}",
-        f"Felt range: [{lower_felt[0]:.0f},{lower_felt[1]:.0f},{lower_felt[2]:.0f}]"
-        f" -> [{upper_felt[0]:.0f},{upper_felt[1]:.0f},{upper_felt[2]:.0f}]",
-        f"[M] {'MASK' if state['show_mask'] else 'RESULT'} | [N/P] next/prev | [S] save | [Q] quit",
+        f"V=cycle view  N/P=image  S=save  Q=quit",
     ]
-    for i, line in enumerate(lines):
-        cv2.putText(debug_image, line, (10, 25 + i * 22),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255,255,255), 2)
-        cv2.putText(debug_image, line, (10, 25 + i * 22),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0,0,0), 1)
+    for i, ln in enumerate(lines_r):
+        put_text(result_img, ln, (10, 22 + i*22), scale=0.55)
 
-    return ball_mask, debug_image, len(balls)
+    # ── VIEW_MASK ──────────────────────────────────────────────────────────────
+    mask_img = cv2.cvtColor(ball_mask, cv2.COLOR_GRAY2BGR)
+    # Overlay accepted boxes in green on the mask
+    for (x, y, bw, bh, bcx, bcy, _) in accepted:
+        cv2.rectangle(mask_img, (x, y), (x+bw, y+bh), (0, 255, 0), 2)
+    put_text(mask_img, f"VIEW: MASK  |  white blobs = ball candidates", (10, 22), scale=0.55)
+    put_text(mask_img, f"Green boxes = passing contour filters ({len(accepted)} balls)", (10, 44), scale=0.55)
+
+    # ── VIEW_CONTOURS ─────────────────────────────────────────────────────────
+    # Show ALL contours color-coded by rejection reason
+    contour_img = image.copy()
+    # Rejected blobs
+    reason_colors = {
+        "tiny":         (80,  80,  80),   # dark grey
+        "no perimeter": (80,  80,  80),
+        "circ":         (0,   0,   255),  # red  = failed circularity
+        "ar":           (0,   165, 255),  # orange = failed aspect ratio
+        "area small":   (255, 0,   255),  # magenta = too small
+        "area large":   (255, 0,   100),  # pink = too large
+    }
+    for (x, y, bw, bh, reason) in rejected:
+        # Pick color by reason prefix
+        color = (80, 80, 80)
+        for key, col in reason_colors.items():
+            if reason.startswith(key):
+                color = col
+                break
+        cv2.rectangle(contour_img, (x, y), (x+bw, y+bh), color, 1)
+        put_text(contour_img, reason, (x, y-3), scale=0.35, thickness=1)
+
+    # Accepted blobs on top in green
+    for (x, y, bw, bh, bcx, bcy, exp_diam) in accepted:
+        cv2.rectangle(contour_img, (x, y), (x+bw, y+bh), (0, 255, 0), 2)
+        cv2.circle(contour_img, (bcx, bcy), max(1, int(exp_diam/2)), (255,255,0), 1)
+
+    cv2.polylines(contour_img, [pts], True, (255, 0, 0), 2)
+
+    # Legend
+    legend = [
+        (f"VIEW: CONTOURS  |  accepted={len(accepted)}  rejected={len(rejected)}",  (255,255,255)),
+        ("green  = accepted",              (0,   255, 0)),
+        ("red    = failed circularity",    (0,   0,   255)),
+        ("orange = failed aspect ratio",   (0,   165, 255)),
+        ("magenta= too small (area)",      (255, 0,   255)),
+        ("grey   = tiny / noise",          (150, 150, 150)),
+    ]
+    for i, (txt, col) in enumerate(legend):
+        cv2.putText(contour_img, txt, (10, 22 + i*20),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0,0,0), 3)
+        cv2.putText(contour_img, txt, (10, 22 + i*20),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, col,   1)
+
+    return ball_mask, result_img, mask_img, contour_img, len(accepted)
 
 
-def on_trackbar_change(_):
-    """Called whenever any trackbar moves — rerun detection and refresh display."""
+# ── Refresh the viewer window ─────────────────────────────────────────────────
+def refresh(_=None):
     if state["image"] is None or state["table_quad"] is None:
         return
 
-    p = get_params_from_trackbars()
-    mask, result, count = run_detection(state["image"], state["table_quad"], p)
+    mp = get_mask_params()
+    cp = get_contour_params()
 
-    # Resize for display (keep aspect ratio, max 1280 wide)
-    display = mask if state["show_mask"] else result
-    dh, dw  = display.shape[:2]
-    max_w   = 1280
-    if dw > max_w:
-        scale   = max_w / dw
-        display = cv2.resize(display, (max_w, int(dh * scale)))
+    _, result_img, mask_img, contour_img, n = build_displays(
+        state["image"], state["table_quad"], mp, cp)
 
-    if state["show_mask"]:
-        display = cv2.cvtColor(display, cv2.COLOR_GRAY2BGR)
-
-    cv2.imshow(state["window"], display)
+    views = [result_img, mask_img, contour_img]
+    display = resize_for_display(views[state["view"]])
+    cv2.imshow(state["win_view"], display)
 
 
 def load_image(path):
@@ -200,125 +303,121 @@ def load_image(path):
     if image is None:
         print(f"[WARN] Could not load: {path}")
         return
-    state["image"] = image
-    table_quad, _ = detect_table(image)
-    if table_quad is None:
-        print(f"[WARN] Table not detected in: {path}")
+    state["image"]      = image
+    table_quad, _       = detect_table(image)
     state["table_quad"] = table_quad
-    print(f"Loaded: {os.path.basename(path)}  "
-          f"{'Table found ✅' if table_quad is not None else 'Table NOT found ❌'}")
-    # Update window title
-    cv2.setWindowTitle(state["window"],
-                       f"Ball Detection Tuner — {os.path.basename(path)}")
-    on_trackbar_change(0)
+    status = "Table ✅" if table_quad is not None else "Table ❌ NOT FOUND"
+    print(f"  {os.path.basename(path)}  —  {status}")
+    cv2.setWindowTitle(state["win_view"],
+        f"[ Viewer ]  {os.path.basename(path)}  |  "
+        f"V=cycle  N/P=image  S=save  Q=quit")
+    refresh()
 
 
-def save_params(p):
-    out = {k: v for k, v in p.items()}
-    # Convert trackbar integers back to real values
-    out["circularity_min"] = p["circularity_min"] / 100.0
-    out["aspect_min"]      = p["aspect_min"]      / 100.0
-    out["aspect_max"]      = p["aspect_max"]      / 100.0
-    out["area_min_pct"]    = p["area_min_pct"]    / 100.0
-    out["area_max_pct"]    = p["area_max_pct"]    / 100.0
+def save_params():
+    mp = get_mask_params()
+    cp = get_contour_params()
+    out = {**mp,
+           "circularity_min": cp["circularity_min"] / 100.0,
+           "aspect_min":      cp["aspect_min"]      / 100.0,
+           "aspect_max":      cp["aspect_max"]      / 100.0,
+           "area_min_pct":    cp["area_min_pct"]    / 100.0,
+           "area_max_pct":    cp["area_max_pct"]    / 100.0,
+           "min_abs_area":    cp["min_abs_area"],
+           }
     with open("tuned_params.json", "w") as f:
         json.dump(out, f, indent=2)
-    print("✅ Parameters saved to tuned_params.json")
+    print("✅  Saved to tuned_params.json")
     print(json.dumps(out, indent=2))
 
 
+# ── Main ──────────────────────────────────────────────────────────────────────
 def main():
-    # ── Collect images ─────────────────────────────────────────────────────────
+    # Collect images
     if len(sys.argv) > 1:
         path = sys.argv[1]
         if os.path.isdir(path):
             exts = (".jpg", ".jpeg", ".png")
             state["images"] = sorted([
                 os.path.join(path, f) for f in os.listdir(path)
-                if f.lower().endswith(exts)
-            ])
+                if f.lower().endswith(exts)])
         else:
             state["images"] = [path]
     else:
-        # Default: look for development_set folder
         folder = "development_set"
         if os.path.isdir(folder):
             exts = (".jpg", ".jpeg", ".png")
             state["images"] = sorted([
                 os.path.join(folder, f) for f in os.listdir(folder)
-                if f.lower().endswith(exts)
-            ])
+                if f.lower().endswith(exts)])
         else:
             print("Usage: python tuner.py <image_or_folder>")
-            print("       or place images in 'development_set/' folder")
             sys.exit(1)
 
     if not state["images"]:
         print("No images found!")
         sys.exit(1)
 
-    print(f"Loaded {len(state['images'])} images")
+    print(f"Found {len(state['images'])} images\n")
 
     # ── Create windows ─────────────────────────────────────────────────────────
-    cv2.namedWindow(state["window"],    cv2.WINDOW_NORMAL)
-    cv2.namedWindow(state["ctrl_window"], cv2.WINDOW_NORMAL)
-    cv2.resizeWindow(state["ctrl_window"], 500, 620)
+    cv2.namedWindow(state["win_view"],    cv2.WINDOW_NORMAL)
+    cv2.namedWindow(state["win_mask"],    cv2.WINDOW_NORMAL)
+    cv2.namedWindow(state["win_contour"], cv2.WINDOW_NORMAL)
+    cv2.resizeWindow(state["win_mask"],    480, 400)
+    cv2.resizeWindow(state["win_contour"], 480, 380)
 
-    w = state["ctrl_window"]
-
-    # ── Create trackbars ───────────────────────────────────────────────────────
-    # (name, window, default, max, callback)
-    trackbars = [
-        # Felt masking
-        ("felt_h_margin",  w, PARAMS["felt_h_margin"],  30,  on_trackbar_change),
-        ("felt_s_margin",  w, PARAMS["felt_s_margin"],  100, on_trackbar_change),
-        ("felt_v_margin",  w, PARAMS["felt_v_margin"],  100, on_trackbar_change),
-        # Dark removal
-        ("dark_s_max",     w, PARAMS["dark_s_max"],     255, on_trackbar_change),
-        ("dark_v_max",     w, PARAMS["dark_v_max"],     100, on_trackbar_change),
-        # Morphology
-        ("erode_table",    w, PARAMS["erode_table"],    40,  on_trackbar_change),
-        ("morph_kernel",   w, PARAMS["morph_kernel"],   20,  on_trackbar_change),
-        # Size filter (as % of expected area)
-        ("area_min_pct",   w, PARAMS["area_min_pct"],   100, on_trackbar_change),
-        ("area_max_pct",   w, PARAMS["area_max_pct"],   500, on_trackbar_change),
-        # Shape filters (x100 to avoid floats)
-        ("circ_min",       w, PARAMS["circularity_min"],100, on_trackbar_change),
-        ("aspect_min",     w, PARAMS["aspect_min"],     100, on_trackbar_change),
-        ("aspect_max",     w, PARAMS["aspect_max"],     800, on_trackbar_change),
+    # ── Mask parameter trackbars ───────────────────────────────────────────────
+    wm = state["win_mask"]
+    mask_trackbars = [
+        # name               window  default                          max   cb
+        ("felt_h_margin", wm, MASK_DEFAULTS["felt_h_margin"],  30,  refresh),
+        ("felt_s_margin", wm, MASK_DEFAULTS["felt_s_margin"],  120, refresh),
+        ("felt_v_margin", wm, MASK_DEFAULTS["felt_v_margin"],  120, refresh),
+        ("dark_s_max",    wm, MASK_DEFAULTS["dark_s_max"],     255, refresh),
+        ("dark_v_max",    wm, MASK_DEFAULTS["dark_v_max"],     100, refresh),
+        ("erode_table",   wm, MASK_DEFAULTS["erode_table"],    50,  refresh),
+        ("morph_kernel",  wm, MASK_DEFAULTS["morph_kernel"],   20,  refresh),
     ]
+    for nm, win, default, maxval, cb in mask_trackbars:
+        cv2.createTrackbar(nm, win, default, maxval, cb)
 
-    for name, win, default, maxval, cb in trackbars:
-        cv2.createTrackbar(name, win, default, maxval, cb)
+    # ── Contour filter trackbars ───────────────────────────────────────────────
+    wc = state["win_contour"]
+    contour_trackbars = [
+        ("min_abs_area", wc, CONTOUR_DEFAULTS["min_abs_area"],    500, refresh),
+        ("area_min_pct", wc, CONTOUR_DEFAULTS["area_min_pct"],    200, refresh),
+        ("area_max_pct", wc, CONTOUR_DEFAULTS["area_max_pct"],    800, refresh),
+        ("circ_min",     wc, CONTOUR_DEFAULTS["circularity_min"], 100, refresh),
+        ("aspect_min",   wc, CONTOUR_DEFAULTS["aspect_min"],      200, refresh),
+        ("aspect_max",   wc, CONTOUR_DEFAULTS["aspect_max"],      800, refresh),
+    ]
+    for nm, win, default, maxval, cb in contour_trackbars:
+        cv2.createTrackbar(nm, win, default, maxval, cb)
 
     # ── Load first image ───────────────────────────────────────────────────────
-    load_image(state["images"][state["image_idx"]])
+    load_image(state["images"][0])
 
-    # ── Main loop ──────────────────────────────────────────────────────────────
-    print("\nControls:")
-    print("  Q     — quit")
-    print("  S     — save current params to tuned_params.json")
-    print("  M     — toggle mask / result view")
-    print("  N     — next image")
-    print("  P     — previous image")
+    print("Controls:")
+    print("  V   — cycle view: RESULT → MASK → CONTOURS")
+    print("  N/P — next / previous image")
+    print("  S   — save params to tuned_params.json")
+    print("  Q   — quit\n")
 
     while True:
         key = cv2.waitKey(50) & 0xFF
 
-        if key == ord('q') or key == 27:
+        if key in (ord('q'), 27):
             break
-
         elif key == ord('s'):
-            save_params(get_params_from_trackbars())
-
-        elif key == ord('m'):
-            state["show_mask"] = not state["show_mask"]
-            on_trackbar_change(0)
-
+            save_params()
+        elif key == ord('v'):
+            state["view"] = (state["view"] + 1) % 3
+            print(f"  View → {VIEW_LABELS[state['view']]}")
+            refresh()
         elif key == ord('n'):
             state["image_idx"] = (state["image_idx"] + 1) % len(state["images"])
             load_image(state["images"][state["image_idx"]])
-
         elif key == ord('p'):
             state["image_idx"] = (state["image_idx"] - 1) % len(state["images"])
             load_image(state["images"][state["image_idx"]])
