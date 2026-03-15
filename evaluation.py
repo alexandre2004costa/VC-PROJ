@@ -226,6 +226,7 @@ def evaluate_dataset(images_dir, coco_json_path, debug_dir, iou_threshold=0.3):
         found_pct = r["tp"] / r["gt_total"] * 100 if r["gt_total"] > 0 else 0
         print(f"  {fname:<48} {r['gt_total']:>4} {r['predicted']:>4} "
               f"{found_pct:>6.0f}% {r['fn']:>7} {r['fp']:>6}")
+        print("─" * 80)
 
     # ── Overall summary ────────────────────────────────────────────────────────
     precision   = total_tp / (total_tp + total_fp) if (total_tp + total_fp) > 0 else 0
