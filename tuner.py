@@ -20,14 +20,13 @@ import os
 import sys
 import json
 from table import detect_table
-from ball import get_expected_ball_area
+from ball import build_mask, filter_contours
 
 # ── View modes ────────────────────────────────────────────────────────────────
 VIEW_RESULT   = 0   # final detections on original image
 VIEW_MASK     = 1   # binary ball mask after felt/dark removal
 VIEW_CONTOURS = 2   # all contours before filtering, color coded by rejection reason
 VIEW_LABELS   = ["RESULT", "MASK", "CONTOURS (pre-filter)"]
-
 
 
 def resize_for_display(img, max_w=1280):
@@ -56,12 +55,11 @@ MASK_DEFAULTS = {
 }
 
 CONTOUR_DEFAULTS = {
-    "area_min_pct":    40,   # stored as int, real = /100
-    "area_max_pct":    250,  # stored as int, real = /100
-    "circularity_min": 35,   # stored as int, real = /100
-    "aspect_min":      25,   # stored as int, real = /100
-    "aspect_max":      400,  # stored as int, real = /100
-    "min_abs_area":    30,   # absolute pixel area floor
+    "min_abs_area":    150,
+    "area_max":        6000,
+    "circularity_min": 40,   # 0.40
+    "aspect_min":      25,   # 0.25
+    "aspect_max":      400,  # 4.00
 }
 
 # ── Global state ──────────────────────────────────────────────────────────────
@@ -94,115 +92,14 @@ def get_mask_params():
 def get_contour_params():
     w = state["win_contour"]
     return {
-        "area_min_pct":    cv2.getTrackbarPos("area_min_pct",    w),
-        "area_max_pct":    cv2.getTrackbarPos("area_max_pct",    w),
-        "circularity_min": cv2.getTrackbarPos("circ_min",        w),
-        "aspect_min":      cv2.getTrackbarPos("aspect_min",      w),
-        "aspect_max":      cv2.getTrackbarPos("aspect_max",      w),
-        "min_abs_area":    cv2.getTrackbarPos("min_abs_area",    w),
+        "min_abs_area":    cv2.getTrackbarPos("min_abs_area", w),
+        "area_max":        cv2.getTrackbarPos("area_max",     w),
+        "circularity_min": cv2.getTrackbarPos("circ_min",     w),
+        "aspect_min":      cv2.getTrackbarPos("aspect_min",   w),
+        "aspect_max":      cv2.getTrackbarPos("aspect_max",   w),
     }
 
 
-# ── Stage 1: build the binary ball mask ───────────────────────────────────────
-def build_mask(image, table_quad, mp):
-    h, w = image.shape[:2]
-    pts  = table_quad.reshape(-1, 2).astype(np.int32)
-
-    table_mask = np.zeros((h, w), dtype=np.uint8)
-    cv2.fillPoly(table_mask, [pts], 255)
-
-    k_size           = max(3, mp["erode_table"] | 1)
-    erode_kernel     = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_size, k_size))
-    table_mask_inner = cv2.erode(table_mask, erode_kernel)
-
-    hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
-
-    M = cv2.moments(pts.reshape(-1, 1, 2))
-    if M["m00"] == 0:
-        return np.zeros((h, w), dtype=np.uint8), hsv, pts, 0, 0, 0
-    cx_t = int(M["m10"] / M["m00"])
-    cy_t = int(M["m01"] / M["m00"])
-    patch  = hsv[max(0, cy_t-15):cy_t+15, max(0, cx_t-15):cx_t+15]
-    felt_h = float(np.median(patch[:,:,0]))
-    felt_s = float(np.median(patch[:,:,1]))
-    felt_v = float(np.median(patch[:,:,2]))
-
-    lower_felt = np.array([max(0,   felt_h - mp["felt_h_margin"]),
-                           max(0,   felt_s - mp["felt_s_margin"]),
-                           max(0,   felt_v - mp["felt_v_margin"])])
-    upper_felt = np.array([min(180, felt_h + mp["felt_h_margin"]), 255, 255])
-
-    blue_mask = cv2.inRange(hsv, lower_felt, upper_felt)
-    non_blue  = cv2.bitwise_not(blue_mask)
-    ball_mask = cv2.bitwise_and(non_blue, non_blue, mask=table_mask_inner)
-
-    lower_dark = np.array([0, 0, 0])
-    upper_dark = np.array([180, mp["dark_s_max"], mp["dark_v_max"]])
-    dark_mask  = cv2.inRange(hsv, lower_dark, upper_dark)
-    ball_mask  = cv2.bitwise_and(ball_mask, cv2.bitwise_not(dark_mask))
-
-    mk     = max(3, mp["morph_kernel"] | 1)
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (mk, mk))
-    ball_mask = cv2.morphologyEx(ball_mask, cv2.MORPH_OPEN,  kernel)
-    ball_mask = cv2.morphologyEx(ball_mask, cv2.MORPH_CLOSE, kernel)
-
-    return ball_mask, hsv, pts, felt_h, felt_s, felt_v
-
-
-# ── Stage 2: filter contours ──────────────────────────────────────────────────
-def filter_contours(ball_mask, table_quad, cp):
-    """
-    Returns:
-      accepted  — list of (x,y,w,h,cx,cy,expected_diam)
-      rejected  — list of (x,y,w,h, reason_string)
-    """
-    contours, _ = cv2.findContours(ball_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-
-    circ_min   = cp["circularity_min"] / 100.0
-    ar_min     = cp["aspect_min"]      / 100.0
-    ar_max     = cp["aspect_max"]      / 100.0
-
-    accepted, rejected = [], []
-
-    for cnt in contours:
-        area = cv2.contourArea(cnt)
-        x, y, bw, bh = cv2.boundingRect(cnt)
-
-        # Absolute floor
-        if area < cp["min_abs_area"]:
-            rejected.append((x, y, bw, bh, "tiny"))
-            continue
-
-        perimeter = cv2.arcLength(cnt, True)
-        if perimeter == 0:
-            rejected.append((x, y, bw, bh, "no perimeter"))
-            continue
-
-        circularity = (4 * np.pi * area) / (perimeter ** 2)
-        if circularity < circ_min:
-            rejected.append((x, y, bw, bh, f"circ={circularity:.2f}"))
-            continue
-
-        ar = bw / bh if bh > 0 else 0
-        if ar < ar_min or ar > ar_max:
-            rejected.append((x, y, bw, bh, f"ar={ar:.2f}"))
-            continue
-
-        bcx, bcy = x + bw // 2, y + bh // 2
-        expected_area, expected_diam = get_expected_ball_area(bcx, bcy, table_quad)
-        area_min_thresh = expected_area * (cp["area_min_pct"] / 100.0)
-        area_max_thresh = expected_area * (cp["area_max_pct"] / 100.0)
-
-        if area < area_min_thresh:
-            rejected.append((x, y, bw, bh, f"area small {area:.0f}<{area_min_thresh:.0f}"))
-            continue
-        if area > area_max_thresh:
-            rejected.append((x, y, bw, bh, f"area large {area:.0f}>{area_max_thresh:.0f}"))
-            continue
-
-        accepted.append((x, y, bw, bh, bcx, bcy, expected_diam))
-
-    return accepted, rejected
 
 
 # ── Build the three possible display images ────────────────────────────────────
@@ -212,9 +109,9 @@ def build_displays(image, table_quad, mp, cp):
 
     # ── VIEW_RESULT ────────────────────────────────────────────────────────────
     result_img = image.copy()
-    for (x, y, bw, bh, bcx, bcy, exp_diam) in accepted:
+    for (x, y, bw, bh, bcx, bcy) in accepted:
         cv2.rectangle(result_img, (x, y), (x+bw, y+bh), (0, 255, 0), 2)
-        cv2.circle(result_img, (bcx, bcy), max(1, int(exp_diam/2)), (255,255,0), 1)
+        cv2.circle(result_img, (bcx, bcy), 3, (0, 0, 255), -1)
         put_text(result_img, str(len([b for b in accepted if b[4] <= bcx])),
                  (x, y-5), scale=0.45)
     cv2.polylines(result_img, [pts], True, (255, 0, 0), 2)
@@ -230,7 +127,7 @@ def build_displays(image, table_quad, mp, cp):
     # ── VIEW_MASK ──────────────────────────────────────────────────────────────
     mask_img = cv2.cvtColor(ball_mask, cv2.COLOR_GRAY2BGR)
     # Overlay accepted boxes in green on the mask
-    for (x, y, bw, bh, bcx, bcy, _) in accepted:
+    for (x, y, bw, bh, bcx, bcy) in accepted:
         cv2.rectangle(mask_img, (x, y), (x+bw, y+bh), (0, 255, 0), 2)
     put_text(mask_img, f"VIEW: MASK  |  white blobs = ball candidates", (10, 22), scale=0.55)
     put_text(mask_img, f"Green boxes = passing contour filters ({len(accepted)} balls)", (10, 44), scale=0.55)
@@ -258,9 +155,9 @@ def build_displays(image, table_quad, mp, cp):
         put_text(contour_img, reason, (x, y-3), scale=0.35, thickness=1)
 
     # Accepted blobs on top in green
-    for (x, y, bw, bh, bcx, bcy, exp_diam) in accepted:
+    for (x, y, bw, bh, bcx, bcy) in accepted:
         cv2.rectangle(contour_img, (x, y), (x+bw, y+bh), (0, 255, 0), 2)
-        cv2.circle(contour_img, (bcx, bcy), max(1, int(exp_diam/2)), (255,255,0), 1)
+        cv2.circle(contour_img, (bcx, bcy), 3, (255,255,0), 1)
 
     cv2.polylines(contour_img, [pts], True, (255, 0, 0), 2)
 
@@ -385,12 +282,11 @@ def main():
     # ── Contour filter trackbars ───────────────────────────────────────────────
     wc = state["win_contour"]
     contour_trackbars = [
-        ("min_abs_area", wc, CONTOUR_DEFAULTS["min_abs_area"],    500, refresh),
-        ("area_min_pct", wc, CONTOUR_DEFAULTS["area_min_pct"],    200, refresh),
-        ("area_max_pct", wc, CONTOUR_DEFAULTS["area_max_pct"],    800, refresh),
-        ("circ_min",     wc, CONTOUR_DEFAULTS["circularity_min"], 100, refresh),
-        ("aspect_min",   wc, CONTOUR_DEFAULTS["aspect_min"],      200, refresh),
-        ("aspect_max",   wc, CONTOUR_DEFAULTS["aspect_max"],      800, refresh),
+        ("min_abs_area", wc, CONTOUR_DEFAULTS["min_abs_area"],    2000, refresh),
+        ("area_max",     wc, CONTOUR_DEFAULTS["area_max"],        20000, refresh),
+        ("circ_min",     wc, CONTOUR_DEFAULTS["circularity_min"], 100,  refresh),
+        ("aspect_min",   wc, CONTOUR_DEFAULTS["aspect_min"],      200,  refresh),
+        ("aspect_max",   wc, CONTOUR_DEFAULTS["aspect_max"],      800,  refresh),
     ]
     for nm, win, default, maxval, cb in contour_trackbars:
         cv2.createTrackbar(nm, win, default, maxval, cb)

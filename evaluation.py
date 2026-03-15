@@ -2,9 +2,22 @@ import os
 import json
 import cv2
 import numpy as np
-
+from task1 import process_image
 
 BALL_CATEGORIES = {"Solid", "Striped", "Black", "Cue"}
+FELT_H_MARGIN  = 8
+FELT_S_MARGIN  = 40
+FELT_V_MARGIN  = 50
+DARK_S_MAX     = 60
+DARK_V_MAX     = 25
+ERODE_TABLE    = 15
+MORPH_KERNEL   = 5
+AREA_MIN       = 150
+AREA_MAX       = 6000
+CIRCULARITY_MIN= 40
+ASPECT_MIN     = 25
+ASPECT_MAX     = 400
+
 
 # ── Load COCO annotations ──────────────────────────────────────────────────────
 def load_coco_annotations(coco_json_path):
@@ -97,15 +110,25 @@ def compute_iou(boxA, boxB):
 
 def evaluate_image(image_path, gt_boxes_info, debug_dir, iou_threshold=0.3):
 
-    from task1 import process_image
-
     image = cv2.imread(image_path)
     name  = os.path.splitext(os.path.basename(image_path))[0]
 
     # Filter out Dots — we don't care about them
     gt_boxes_info = [a for a in gt_boxes_info if a["category_name"] in BALL_CATEGORIES]
-
-    result     = process_image(image_path, debug_dir)
+    
+    result = process_image(image_path, debug_dir,
+                        felt_h_margin  = FELT_H_MARGIN,
+                           felt_s_margin  = FELT_S_MARGIN,
+                           felt_v_margin  = FELT_V_MARGIN,
+                           dark_s_max     = DARK_S_MAX,
+                           dark_v_max     = DARK_V_MAX,
+                           erode_table    = ERODE_TABLE,
+                           morph_kernel   = MORPH_KERNEL,
+                           area_min       = AREA_MIN,
+                           area_max       = AREA_MAX,
+                           circularity_min= CIRCULARITY_MIN,
+                           aspect_min     = ASPECT_MIN,
+                           aspect_max     = ASPECT_MAX)
     pred_boxes = [[b["x"], b["y"], b["w"], b["h"]] for b in result["balls"]]
     gt_boxes   = [ann["bbox"] for ann in gt_boxes_info]
 
@@ -264,7 +287,7 @@ def evaluate_dataset(images_dir, coco_json_path, debug_dir, iou_threshold=0.3):
 if __name__ == "__main__":
     evaluate_dataset(
         images_dir    = "new",
-        coco_json_path = "original_images/train/_annotations.coco.json",
+        coco_json_path = "new/_annotations.coco.json",
         debug_dir     = "eval_output",
         iou_threshold = 0.3
     )

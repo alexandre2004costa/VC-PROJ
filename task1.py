@@ -29,7 +29,20 @@ def draw_table(image, table_quad):
             cv2.putText(debug, str(i), (int(x) + 8, int(y) - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
     return debug
 
-def process_image(image_path, debug_dir):
+def process_image(image_path, debug_dir,
+                  # ↓ paste values from tuned_params.json here
+                  felt_h_margin ,
+                  felt_s_margin,
+                  felt_v_margin,
+                  dark_s_max,
+                  dark_v_max,
+                  erode_table ,
+                  morph_kernel,
+                  area_min,
+                  area_max,
+                  circularity_min,
+                  aspect_min,
+                  aspect_max):
     image = cv2.imread(image_path)
     if image is None:
         raise ValueError(f"Erro a carregar imagem: {image_path}")
@@ -46,7 +59,22 @@ def process_image(image_path, debug_dir):
     if table_quad is not None and len(table_quad) == 4:
         debug_image  = draw_table(image, table_quad)
         warped_table = warp_table(image, table_quad)
-        balls = detect_balls(image, table_quad, debug_dir, name, ext)
+        balls = detect_balls(
+            image, table_quad, debug_dir, name, ext,
+            # ↓ paste values from tuned_params.json here
+            felt_h_margin  = felt_h_margin,
+            felt_s_margin  = felt_s_margin,
+            felt_v_margin  = felt_v_margin,
+            dark_s_max     = dark_s_max,
+            dark_v_max     = dark_v_max,
+            erode_table    = erode_table,
+            morph_kernel   = morph_kernel,
+            area_min       = area_min,
+            area_max       = area_max,
+            circularity_min= circularity_min,
+            aspect_min     = aspect_min,
+            aspect_max     = aspect_max,
+        )
     else:
         print(f"[{name}] Mesa não detetada com confiança.")
         debug_image  = image.copy()
