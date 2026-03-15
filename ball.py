@@ -87,105 +87,151 @@ def detect_dark_balls(image, table_mask, hsv, pts):
 
     return dark_balls
 
-def detect_balls(image, table_quad, debug_dir, name, ext):
+def detect_balls(image, table_quad, debug_dir, name, ext,
+                 felt_h_margin=8, felt_s_margin=40, felt_v_margin=50,
+                 dark_s_max=60, dark_v_max=25,
+                 erode_table=15, morph_kernel=5,
+                 area_min=150, area_max=6000, circularity_min=40,
+                 aspect_min=25, aspect_max=400):
+
     name = name[:name.rfind('.')]
     debug_image = image.copy()
-    h, w = image.shape[:2]
+    mp = {
+        "felt_h_margin": felt_h_margin,
+        "felt_s_margin": felt_s_margin,
+        "felt_v_margin": felt_v_margin,
+        "dark_s_max":    dark_s_max,
+        "dark_v_max":    dark_v_max,
+        "erode_table":   erode_table,
+        "morph_kernel":  morph_kernel,
+    }
 
-    # --- Step 1: Table mask ---
-    table_mask = np.zeros((h, w), dtype=np.uint8)
-    pts = table_quad.reshape(-1, 2).astype(np.int32)
-    cv2.fillPoly(table_mask, [pts], 255)
+    cp = {
+        "min_abs_area":    area_min,
+        "area_max":        area_max,
+        "circularity_min": circularity_min,  # x100, same as tuner
+        "aspect_min":      aspect_min,       # x100, same as tuner
+        "aspect_max":      aspect_max,       # x100, same as tuner
+    }
 
-    erode_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
-    table_mask_inner = cv2.erode(table_mask, erode_kernel)
-
-    hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
-
-    # --- Step 2: Adaptive felt color sampling ---
-    M = cv2.moments(pts.reshape(-1, 1, 2))
-    cx_table = int(M["m10"] / M["m00"])
-    cy_table = int(M["m01"] / M["m00"])
-    patch    = hsv[cy_table-15:cy_table+15, cx_table-15:cx_table+15]
-    felt_h   = float(np.median(patch[:,:,0]))
-    felt_s   = float(np.median(patch[:,:,1]))
-    felt_v   = float(np.median(patch[:,:,2]))
-
-    lower_felt = np.array([max(0,   felt_h - 8),
-                           max(0,   felt_s - 40),
-                           max(0,   felt_v - 50)])
-    upper_felt = np.array([min(180, felt_h + 8), 255, 255])
-
-    blue_mask = cv2.inRange(hsv, lower_felt, upper_felt)
-    non_blue  = cv2.bitwise_not(blue_mask)
-    ball_mask = cv2.bitwise_and(non_blue, non_blue, mask=table_mask_inner)
-
-    lower_dark = np.array([0,   0,  0])
-    upper_dark = np.array([180, 60, 25])
-    dark_mask  = cv2.inRange(hsv, lower_dark, upper_dark)
-    ball_mask  = cv2.bitwise_and(ball_mask, cv2.bitwise_not(dark_mask))
-
-    # --- Step 3: Clean up ---
-    kernel    = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-    ball_mask = cv2.morphologyEx(ball_mask, cv2.MORPH_OPEN,  kernel)
-    ball_mask = cv2.morphologyEx(ball_mask, cv2.MORPH_CLOSE, kernel)
-
-    # --- Step 4: Contours with perspective-aware size filter ---
-    contours, _ = cv2.findContours(ball_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    ball_mask, hsv, pts, felt_h, felt_s, felt_v = build_mask(image, table_quad, mp)
+    accepted, rejected = filter_contours(ball_mask, table_quad, cp)
 
     balls = []
-    for cnt in contours:
-        area = cv2.contourArea(cnt)
-        if area < 50:   # absolute minimum to ignore single pixel noise
-            continue
-
-        perimeter = cv2.arcLength(cnt, True)
-        if perimeter == 0:
-            continue
-
-        circularity = (4 * np.pi * area) / (perimeter ** 2)
-        if circularity < 0.35:
-            continue
-
-        x, y, bw, bh = cv2.boundingRect(cnt)
-        aspect_ratio = bw / bh
-        if aspect_ratio > 4.0 or aspect_ratio < 0.25:
-            continue
-
-        cx, cy = x + bw // 2, y + bh // 2
-
-        # --- Perspective-aware size filter ---
-        expected_area, expected_diam = get_expected_ball_area(cx, cy, table_quad)
-
-        # Allow 40% smaller and 100% larger than expected
-        # (looser upper bound handles balls close to camera or clustered)
-        area_min = expected_area * 0.4
-        area_max = expected_area * 2.5
-
-        print(f"  pos=({cx},{cy}) area={area:.0f} "
-              f"expected={expected_area:.0f} "
-              f"range=[{area_min:.0f}-{area_max:.0f}] "
-              f"circ={circularity:.2f} ar={aspect_ratio:.2f} → "
-              f"{'✅' if area_min <= area <= area_max else '❌'}")
-
-        if not (area_min <= area <= area_max):
-            continue
-
+    for (x, y, bw, bh, cx, cy) in accepted:
         balls.append({
             "x": int(x), "y": int(y),
             "w": int(bw), "h": int(bh),
             "cx": int(cx), "cy": int(cy)
         })
-
-        # Draw box + expected diameter circle for visual debugging
         cv2.rectangle(debug_image, (x, y), (x+bw, y+bh), (0, 255, 0), 2)
-        cv2.circle(debug_image, (cx, cy), int(expected_diam / 2), (255, 255, 0), 1)
+        cv2.circle(debug_image, (cx, cy), 3, (0, 0, 255), -1)
         cv2.putText(debug_image, f"{len(balls)}", (x, y-5),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1)
 
     cv2.polylines(debug_image, [pts], True, (255, 0, 0), 2)
-    cv2.imwrite(os.path.join(debug_dir, f"{name[:name.rfind('.')]}_ball_mask.png"),   ball_mask)
-    #cv2.imwrite(os.path.join(debug_dir, f"{name}_balls_debug{ext}"), debug_image)
+    cv2.imwrite(os.path.join(debug_dir, f"{name}_ball_mask.png"),    ball_mask)
+    cv2.imwrite(os.path.join(debug_dir, f"{name}_balls_debug{ext}"), debug_image)
 
     print(f"[{name}] Detected {len(balls)} balls")
     return balls
+
+# ── Stage 1: build the binary ball mask ───────────────────────────────────────
+def build_mask(image, table_quad, mp):
+    h, w = image.shape[:2]
+    pts  = table_quad.reshape(-1, 2).astype(np.int32)
+
+    table_mask = np.zeros((h, w), dtype=np.uint8)
+    cv2.fillPoly(table_mask, [pts], 255)
+
+    k_size           = max(3, mp["erode_table"] | 1)
+    erode_kernel     = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_size, k_size))
+    table_mask_inner = cv2.erode(table_mask, erode_kernel)
+
+    hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+
+    M = cv2.moments(pts.reshape(-1, 1, 2))
+    if M["m00"] == 0:
+        return np.zeros((h, w), dtype=np.uint8), hsv, pts, 0, 0, 0
+    cx_t = int(M["m10"] / M["m00"])
+    cy_t = int(M["m01"] / M["m00"])
+    patch  = hsv[max(0, cy_t-15):cy_t+15, max(0, cx_t-15):cx_t+15]
+    felt_h = float(np.median(patch[:,:,0]))
+    felt_s = float(np.median(patch[:,:,1]))
+    felt_v = float(np.median(patch[:,:,2]))
+
+    lower_felt = np.array([max(0,   felt_h - mp["felt_h_margin"]),
+                           max(0,   felt_s - mp["felt_s_margin"]),
+                           max(0,   felt_v - mp["felt_v_margin"])])
+    upper_felt = np.array([min(180, felt_h + mp["felt_h_margin"]), 255, 255])
+
+    blue_mask = cv2.inRange(hsv, lower_felt, upper_felt)
+    non_blue  = cv2.bitwise_not(blue_mask)
+    ball_mask = cv2.bitwise_and(non_blue, non_blue, mask=table_mask_inner)
+
+    lower_dark = np.array([0, 0, 0])
+    upper_dark = np.array([180, mp["dark_s_max"], mp["dark_v_max"]])
+    dark_mask  = cv2.inRange(hsv, lower_dark, upper_dark)
+    ball_mask  = cv2.bitwise_and(ball_mask, cv2.bitwise_not(dark_mask))
+
+    mk     = max(3, mp["morph_kernel"] | 1)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (mk, mk))
+    ball_mask = cv2.morphologyEx(ball_mask, cv2.MORPH_OPEN,  kernel)
+    ball_mask = cv2.morphologyEx(ball_mask, cv2.MORPH_CLOSE, kernel)
+
+    return ball_mask, hsv, pts, felt_h, felt_s, felt_v
+
+
+# ── Stage 2: filter contours ──────────────────────────────────────────────────
+def filter_contours(ball_mask, table_quad, cp):
+    """
+    Returns:
+      accepted  — list of (x,y,w,h,cx,cy)
+      rejected  — list of (x,y,w,h, reason_string)
+
+    cp keys:
+      min_abs_area    — absolute minimum contour area
+      area_max        — absolute maximum contour area
+      circularity_min — minimum circularity x100 (35 = 0.35)
+      aspect_min      — minimum aspect ratio x100
+      aspect_max      — maximum aspect ratio x100
+    """
+    contours, _ = cv2.findContours(ball_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+    circ_min = cp["circularity_min"] / 100.0
+    ar_min   = cp["aspect_min"]      / 100.0
+    ar_max   = cp["aspect_max"]      / 100.0
+
+    accepted, rejected = [], []
+
+    for cnt in contours:
+        area = cv2.contourArea(cnt)
+        x, y, bw, bh = cv2.boundingRect(cnt)
+
+        # Absolute area range
+        if area < cp["min_abs_area"]:
+            rejected.append((x, y, bw, bh, "tiny"))
+            continue
+        if area > cp["area_max"]:
+            rejected.append((x, y, bw, bh, f"area large {area:.0f}"))
+            continue
+
+        perimeter = cv2.arcLength(cnt, True)
+        if perimeter == 0:
+            rejected.append((x, y, bw, bh, "no perimeter"))
+            continue
+
+        circularity = (4 * np.pi * area) / (perimeter ** 2)
+        if circularity < circ_min:
+            rejected.append((x, y, bw, bh, f"circ={circularity:.2f}"))
+            continue
+
+        ar = bw / bh if bh > 0 else 0
+        if ar < ar_min or ar > ar_max:
+            rejected.append((x, y, bw, bh, f"ar={ar:.2f}"))
+            continue
+
+        bcx, bcy = x + bw // 2, y + bh // 2
+        accepted.append((x, y, bw, bh, bcx, bcy))
+
+    return accepted, rejected
