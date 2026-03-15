@@ -55,7 +55,7 @@ def process_image(image_path, debug_dir):
 
     cv2.imwrite(debug_path, debug_image)
     cv2.imwrite(mask_path, mask)
-    cv2.imwrite(warped_path, warped_table)
+    #cv2.imwrite(warped_path, warped_table)
 
     return {
         "image_path": image_path,

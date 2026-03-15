@@ -177,7 +177,7 @@ def evaluate_image(image_path, gt_boxes_info, debug_dir, iou_threshold=0.3):
         cv2.putText(debug_img, line, (10, 25 + i * 22),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 0, 0), 1)
 
-    cv2.imwrite(os.path.join(debug_dir, f"{name}_eval.jpg"), debug_img)
+    cv2.imwrite(os.path.join(debug_dir, f"{name[:name.rfind('.')]}_eval.jpg"), debug_img)
 
     return {
         "tp": tp, "fp": fp, "fn": fn,

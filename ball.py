@@ -1,5 +1,6 @@
 import cv2
 import numpy as np
+import os
 
 def get_expected_ball_area(cx, cy, table_quad):
     """
@@ -183,7 +184,7 @@ def detect_balls(image, table_quad, debug_dir, name, ext):
                     cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1)
 
     cv2.polylines(debug_image, [pts], True, (255, 0, 0), 2)
-    #cv2.imwrite(os.path.join(debug_dir, f"{name}_ball_mask.png"),   ball_mask)
+    cv2.imwrite(os.path.join(debug_dir, f"{name[:name.rfind('.')]}_ball_mask.png"),   ball_mask)
     #cv2.imwrite(os.path.join(debug_dir, f"{name}_balls_debug{ext}"), debug_image)
 
     print(f"[{name}] Detected {len(balls)} balls")
