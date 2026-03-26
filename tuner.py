@@ -102,10 +102,17 @@ def get_contour_params():
 
 
 
-# ── Build the three possible display images ────────────────────────────────────
-def build_displays(image, table_quad, mp, cp):
+def build_displays(image, table_quad, carpet_quad, mp, cp):
     ball_mask, hsv, pts, felt_h, felt_s, felt_v = build_mask(image, table_quad, mp)
     accepted, rejected = filter_contours(ball_mask, table_quad, cp)
+
+    # Helper: draw both quads on any image
+    def draw_quads(img):
+        # Table quad in blue (expanded)
+        cv2.polylines(img, [pts], True, (255, 0, 0), 2)
+        # Carpet quad in yellow (original detection)
+        if carpet_quad is not None:
+            cv2.polylines(img, [carpet_quad], True, (0, 255, 255), 2)
 
     # ── VIEW_RESULT ────────────────────────────────────────────────────────────
     result_img = image.copy()
@@ -114,8 +121,7 @@ def build_displays(image, table_quad, mp, cp):
         cv2.circle(result_img, (bcx, bcy), 3, (0, 0, 255), -1)
         put_text(result_img, str(len([b for b in accepted if b[4] <= bcx])),
                  (x, y-5), scale=0.45)
-    cv2.polylines(result_img, [pts], True, (255, 0, 0), 2)
-    # Info overlay
+    draw_quads(result_img)
     lines_r = [
         f"VIEW: RESULT  |  Balls detected: {len(accepted)}",
         f"Felt HSV: H={felt_h:.0f} S={felt_s:.0f} V={felt_v:.0f}",
@@ -126,26 +132,24 @@ def build_displays(image, table_quad, mp, cp):
 
     # ── VIEW_MASK ──────────────────────────────────────────────────────────────
     mask_img = cv2.cvtColor(ball_mask, cv2.COLOR_GRAY2BGR)
-    # Overlay accepted boxes in green on the mask
     for (x, y, bw, bh, bcx, bcy) in accepted:
         cv2.rectangle(mask_img, (x, y), (x+bw, y+bh), (0, 255, 0), 2)
+    draw_quads(mask_img)
     put_text(mask_img, f"VIEW: MASK  |  white blobs = ball candidates", (10, 22), scale=0.55)
     put_text(mask_img, f"Green boxes = passing contour filters ({len(accepted)} balls)", (10, 44), scale=0.55)
+    put_text(mask_img, f"Blue = table quad  Yellow = carpet quad", (10, 66), scale=0.55)
 
     # ── VIEW_CONTOURS ─────────────────────────────────────────────────────────
-    # Show ALL contours color-coded by rejection reason
     contour_img = image.copy()
-    # Rejected blobs
     reason_colors = {
-        "tiny":         (80,  80,  80),   # dark grey
+        "tiny":         (80,  80,  80),
         "no perimeter": (80,  80,  80),
-        "circ":         (0,   0,   255),  # red  = failed circularity
-        "ar":           (0,   165, 255),  # orange = failed aspect ratio
-        "area small":   (255, 0,   255),  # magenta = too small
-        "area large":   (255, 0,   100),  # pink = too large
+        "circ":         (0,   0,   255),
+        "ar":           (0,   165, 255),
+        "area small":   (255, 0,   255),
+        "area large":   (255, 0,   100),
     }
     for (x, y, bw, bh, reason) in rejected:
-        # Pick color by reason prefix
         color = (80, 80, 80)
         for key, col in reason_colors.items():
             if reason.startswith(key):
@@ -153,28 +157,26 @@ def build_displays(image, table_quad, mp, cp):
                 break
         cv2.rectangle(contour_img, (x, y), (x+bw, y+bh), color, 1)
         put_text(contour_img, reason, (x, y-3), scale=0.35, thickness=1)
-
-    # Accepted blobs on top in green
     for (x, y, bw, bh, bcx, bcy) in accepted:
         cv2.rectangle(contour_img, (x, y), (x+bw, y+bh), (0, 255, 0), 2)
-        cv2.circle(contour_img, (bcx, bcy), 3, (255,255,0), 1)
+        cv2.circle(contour_img, (bcx, bcy), 3, (255, 255, 0), 1)
+    draw_quads(contour_img)
 
-    cv2.polylines(contour_img, [pts], True, (255, 0, 0), 2)
-
-    # Legend
     legend = [
-        (f"VIEW: CONTOURS  |  accepted={len(accepted)}  rejected={len(rejected)}",  (255,255,255)),
-        ("green  = accepted",              (0,   255, 0)),
-        ("red    = failed circularity",    (0,   0,   255)),
-        ("orange = failed aspect ratio",   (0,   165, 255)),
-        ("magenta= too small (area)",      (255, 0,   255)),
-        ("grey   = tiny / noise",          (150, 150, 150)),
+        (f"VIEW: CONTOURS  |  accepted={len(accepted)}  rejected={len(rejected)}", (255, 255, 255)),
+        ("green  = accepted",                  (0,   255, 0)),
+        ("red    = failed circularity",         (0,   0,   255)),
+        ("orange = failed aspect ratio",        (0,   165, 255)),
+        ("magenta= too small (area)",           (255, 0,   255)),
+        ("grey   = tiny / noise",               (150, 150, 150)),
+        ("blue   = table quad (expanded)",      (255, 0,   0)),    # <-- new
+        ("yellow = carpet quad (felt only)",    (0,   255, 255)),  # <-- new
     ]
     for i, (txt, col) in enumerate(legend):
         cv2.putText(contour_img, txt, (10, 22 + i*20),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0,0,0), 3)
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 3)
         cv2.putText(contour_img, txt, (10, 22 + i*20),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, col,   1)
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, col, 1)
 
     return ball_mask, result_img, mask_img, contour_img, len(accepted)
 
@@ -188,7 +190,7 @@ def refresh(_=None):
     cp = get_contour_params()
 
     _, result_img, mask_img, contour_img, n = build_displays(
-        state["image"], state["table_quad"], mp, cp)
+        state["image"], state["table_quad"], state['carpet_quad'], mp, cp)
 
     views = [result_img, mask_img, contour_img]
     display = resize_for_display(views[state["view"]])
@@ -201,8 +203,9 @@ def load_image(path):
         print(f"[WARN] Could not load: {path}")
         return
     state["image"]      = image
-    table_quad, _       = detect_table(image)
+    table_quad, carpet_quad, _       = detect_table(image)
     state["table_quad"] = table_quad
+    state['carpet_quad'] = carpet_quad
     status = "Table ✅" if table_quad is not None else "Table ❌ NOT FOUND"
     print(f"  {os.path.basename(path)}  —  {status}")
     cv2.setWindowTitle(state["win_view"],

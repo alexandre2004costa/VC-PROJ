@@ -1,5 +1,139 @@
 import cv2
 import numpy as np
+def detect_table_edges(image, approx_carpet, max_scan_px=80, n_samples=20):
+    """
+    Finds the real table boundary by scanning outward from each carpet edge.
+
+    Strategy:
+    For each of the 4 carpet edges:
+      1. Sample n_samples points evenly along the edge
+      2. From each sample point, shoot a ray outward along the edge's normal
+      3. Walk the ray pixel by pixel until we leave the "table color zone"
+         (i.e. the pixel is no longer blue felt AND no longer the dark wood border)
+      4. Collect all the transition points for this edge
+      5. Fit a line through them (np.polyfit) — this is the real table edge
+    Then recompute the 4 corners as intersections of the 4 fitted lines.
+
+    Parameters:
+    - image:         original BGR image
+    - approx_carpet: the 4-point carpet polygon from detect_table()
+    - max_scan_px:   how far outward to scan (should comfortably cover the wood border)
+    - n_samples:     number of rays to cast per edge
+
+    Returns:
+    - table_quad: 4-point polygon of the full table boundary (or None on failure)
+    """
+    hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+    h_img, w_img = image.shape[:2]
+    pts = approx_carpet.reshape(-1, 2).astype(np.float64)
+    n = len(pts)
+    centroid = pts.mean(axis=0)
+
+    def outward_normal(p1, p2):
+        """Unit normal pointing away from the carpet centroid."""
+        edge = p2 - p1
+        length = np.linalg.norm(edge)
+        if length == 0:
+            return np.array([0.0, 0.0])
+        edge_dir = edge / length
+        normal = np.array([-edge_dir[1], edge_dir[0]])
+        mid = (p1 + p2) / 2
+        if np.dot(normal, mid - centroid) < 0:
+            normal = -normal
+        return normal
+
+    def is_table_zone(px, py):
+        """
+        Returns True while the pixel is still part of the table
+        (blue felt OR dark wood border).
+        Returns False when we've left the table entirely (background).
+        """
+        if px < 0 or py < 0 or px >= w_img or py >= h_img:
+            return False
+        h_val, s_val, v_val = hsv[py, px]
+
+        # Blue felt
+        if 95 <= h_val <= 125 and s_val >= 100 and v_val >= 40:
+            return True
+
+        # Dark wood border: low saturation, mid-dark value, brownish hue
+        # Tune these if your table border has a different color
+        if s_val < 80 and 30 <= v_val <= 180:
+            return True
+
+        return False
+
+    def line_intersect(p1, d1, p2, d2):
+        """Intersection of two infinite lines (point + direction)."""
+        cross = d1[0] * d2[1] - d1[1] * d2[0]
+        if abs(cross) < 1e-10:
+            return None
+        diff = p2 - p1
+        t = (diff[0] * d2[1] - diff[1] * d2[0]) / cross
+        return p1 + t * d1
+
+    fitted_lines = []  # each entry: (point_on_line, direction_vector)
+
+    for i in range(n):
+        p1 = pts[i]
+        p2 = pts[(i + 1) % n]
+        normal = outward_normal(p1, p2)
+
+        edge_dir = (p2 - p1) / np.linalg.norm(p2 - p1)
+
+        # Sample n_samples points evenly along this edge
+        transition_pts = []
+        for j in range(n_samples):
+            t = j / (n_samples - 1)
+            sample = p1 + t * (p2 - p1)
+
+            # Walk outward along the normal until we leave the table zone
+            hit = None
+            for step in range(1, max_scan_px + 1):
+                probe = sample + normal * step
+                px, py = int(round(probe[0])), int(round(probe[1]))
+                if not is_table_zone(px, py):
+                    hit = probe - normal  # step back one — last valid pixel
+                    break
+
+            if hit is not None:
+                transition_pts.append(hit)
+
+        if len(transition_pts) < 2:
+            # Not enough hits — fall back to the carpet edge itself
+            fitted_lines.append((p1.copy(), edge_dir.copy()))
+            continue
+
+        # Fit a line through the transition points
+        # Project onto edge_dir axis, fit in the perpendicular direction
+        tp = np.array(transition_pts)
+
+        # Use PCA-style fit: fit the dominant direction of the point cloud
+        mean_pt = tp.mean(axis=0)
+        centered = tp - mean_pt
+        _, _, vt = np.linalg.svd(centered)
+        fit_dir = vt[0]  # first principal component = line direction
+
+        # Make sure direction is consistent with the original edge direction
+        if np.dot(fit_dir, edge_dir) < 0:
+            fit_dir = -fit_dir
+
+        fitted_lines.append((mean_pt, fit_dir))
+
+    if len(fitted_lines) != 4:
+        return None
+
+    # Recompute 4 corners as intersections of adjacent fitted lines
+    new_pts = []
+    for i in range(4):
+        p1, d1 = fitted_lines[i]
+        p2, d2 = fitted_lines[(i + 1) % 4]
+        pt = line_intersect(p1, d1, p2, d2)
+        if pt is None:
+            return None
+        new_pts.append(pt)
+
+    return np.array(new_pts, dtype=np.int32).reshape(-1, 1, 2)
 
 def detect_table(image):
     """
@@ -13,78 +147,54 @@ def detect_table(image):
     5. Escolher o contorno mais provável da mesa com base em área + proximidade ao centro
     6. Envolver o contorno (Convex Hull) para ignorar buracos e tacos
     7. Aproximar esse contorno a um polígono de exatamente 4 pontos
+    8. Expandir o polígono para incluir as bordas físicas da mesa
 
     Parâmetros:
     - image: imagem original lida com OpenCV
+    - border_expand_px: píxeis a expandir para fora do pano (default: 30)
 
     Retorna:
-    - approx: polígono aproximado da mesa (4 pontos)
+    - approx_expanded: polígono expandido da mesa completa (4 pontos)
+    - approx_carpet: polígono do pano apenas (4 pontos)  
     - mask: máscara binária da segmentação azul
     """
 
-    # Converter a imagem de BGR para HSV
     hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
 
-    # Intervalo de azul que representa a mesa (limites apertados para focar apenas 
-    # no azul vibrante do pano da mesa e ignorar as zonas escuras do fundo) 
     lower_blue = np.array([95, 140, 60])
     upper_blue = np.array([125, 255, 255])
 
-    # Criar máscara binária:
-    # branco onde a imagem está dentro do intervalo azul
-    # preto no resto
     mask = cv2.inRange(hsv, lower_blue, upper_blue)
 
-    # Kernel usado nas operações morfológicas
     kernel = np.ones((5, 5), np.uint8)
-
-    # Fecho morfológico:
-    # ajuda a fechar pequenos buracos dentro da região azul
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
-
-    # Abertura morfológica:
-    # ajuda a remover pequenos ruídos isolados
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
 
-    # Encontrar contornos externos da máscara
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
-    # Se não houver contornos, não foi possível detetar a mesa
     if not contours:
-        return None, mask
+        return None, None, mask
 
-    # Centro da imagem
-    # A ideia é favorecer contornos perto do centro,
-    # porque a mesa costuma estar aproximadamente centrada
     h, w = image.shape[:2]
     cx, cy = w // 2, h // 2
 
     best_contour = None
     best_score = -float('inf')
 
-    # Percorrer todos os contornos para escolher o melhor candidato
     for c in contours:
-
-        # Área do contorno
         area = cv2.contourArea(c)
-
-        # Ignorar contornos muito pequenos
-        if area < 8000: 
+        if area < 8000:
             continue
 
-        # Envolver o contorno (Convex Hull): funciona como um elástico à volta da mesa, 
-        # ignorando as reentrâncias causadas pelos buracos ou braço do jogador
         hull = cv2.convexHull(c)
         hull_area = cv2.contourArea(hull)
         if hull_area == 0:
             continue
-        
-        solidity = float(area) / hull_area
 
+        solidity = float(area) / hull_area
         if solidity < 0.75:
             continue
 
-        # Calcular momentos para obter o centro do contorno
         M = cv2.moments(c)
         if M["m00"] == 0:
             continue
@@ -92,50 +202,46 @@ def detect_table(image):
         x = int(M["m10"] / M["m00"])
         y = int(M["m01"] / M["m00"])
 
-        # Distância do centro do contorno ao centro da imagem
         dist = np.sqrt((x - cx) ** 2 + (y - cy) ** 2)
-
-        # Score simples:
-        # queremos contornos grandes e perto do centro
         score = area - (dist * 100)
 
         if score > best_score:
             best_score = score
             best_contour = c
 
-    # Se nenhum contorno válido foi encontrado
     if best_contour is None:
-        return None, mask
+        return None, None, mask
 
-    # Envolver o contorno (Convex Hull): funciona como um elástico à volta da mesa, 
-    # ignorando as reentrâncias causadas pelos buracos ou braço do jogador
     hull = cv2.convexHull(best_contour)
 
-    # Aproximar o polígono forçando a procura por exatamente 4 pontos
-    # Vamos aumentar o epsilon gradualmente até o polígono ter exatamente 4 vértices
     peri = cv2.arcLength(hull, True)
-    approx = None
-    
+    approx_carpet = None
+
     for i in range(1, 100):
         epsilon = (i * 0.005) * peri
         approx_temp = cv2.approxPolyDP(hull, epsilon, True)
-        
-        # Se encontramos exatamente 4 pontos, paramos a procura
         if len(approx_temp) == 4:
-            approx = approx_temp
+            approx_carpet = approx_temp
             break
-        # Se reduziu para menos de 4 pontos (ex: triângulo), quebramos para não estragar mais
         elif len(approx_temp) < 4:
             break
 
-    # Se o ciclo acima falhar e não encontrar exatamente 4 pontos,
-    # usamos o minAreaRect como fallback para garantir um quadrilátero (retângulo envolvente)
-    if approx is None or len(approx) != 4:
+    if approx_carpet is None or len(approx_carpet) != 4:
         rect = cv2.minAreaRect(hull)
         box = cv2.boxPoints(rect)
-        approx = np.int32(box).reshape(-1, 1, 2)
+        approx_carpet = np.int32(box).reshape(-1, 1, 2)
 
-    return approx, mask
+    # Expand outward to capture the physical border of the table
+    # Scan for real table boundary instead of fixed pixel expansion
+    approx_expanded = detect_table_edges(image, approx_carpet,
+                                         max_scan_px=100, n_samples=100)
+
+    # Fallback: if scanning failed, use the old fixed expansion
+    if approx_expanded is None:
+        #approx_expanded = expand_polygon(approx_carpet, border_expand_px=30)
+        print("COULD NOT DO IT")
+
+    return approx_expanded, approx_carpet, mask
 
 
 def order_points(pts):
