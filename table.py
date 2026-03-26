@@ -1,28 +1,57 @@
 import cv2
 import numpy as np
-def detect_table_edges(image, approx_carpet, max_scan_px=80, n_samples=20):
+def fit_line_ransac(points, edge_dir, normal, carpet_mid,
+                    inlier_thresh_px=4, min_offset_px=8, n_iter=100):
     """
-    Finds the real table boundary by scanning outward from each carpet edge.
+    Finds the offset (along `normal`) that has the most hit points within
+    `inlier_thresh_px` of it — i.e. the line through the most points.
 
-    Strategy:
-    For each of the 4 carpet edges:
-      1. Sample n_samples points evenly along the edge
-      2. From each sample point, shoot a ray outward along the edge's normal
-      3. Walk the ray pixel by pixel until we leave the "table color zone"
-         (i.e. the pixel is no longer blue felt AND no longer the dark wood border)
-      4. Collect all the transition points for this edge
-      5. Fit a line through them (np.polyfit) — this is the real table edge
-    Then recompute the 4 corners as intersections of the 4 fitted lines.
+    Also enforces a minimum distance from the carpet edge (`min_offset_px`)
+    so the table line never collapses back onto the carpet line.
 
-    Parameters:
-    - image:         original BGR image
-    - approx_carpet: the 4-point carpet polygon from detect_table()
-    - max_scan_px:   how far outward to scan (should comfortably cover the wood border)
-    - n_samples:     number of rays to cast per edge
-
-    Returns:
-    - table_quad: 4-point polygon of the full table boundary (or None on failure)
+    Returns the best offset (float), or None if no valid line found.
     """
+    if len(points) < 2:
+        return None
+
+    # Project every hit point onto the normal axis → scalar offset from carpet mid
+    offsets = np.array([np.dot(p - carpet_mid, normal) for p in points])
+
+    # Only consider candidates that are far enough from the carpet edge
+    valid_mask = offsets >= min_offset_px
+    valid_offsets = offsets[valid_mask]
+
+    if len(valid_offsets) == 0:
+        return None
+
+    best_offset    = None
+    best_inliers   = 0
+
+    for _ in range(n_iter):
+        # Pick a random candidate offset from the valid hits
+        candidate = float(np.random.choice(valid_offsets))
+
+        # Count how many (all) offsets are within thresh of this candidate
+        inliers = int(np.sum(np.abs(offsets - candidate) <= inlier_thresh_px))
+
+        if inliers > best_inliers:
+            best_inliers = inliers
+            best_offset  = candidate
+
+    # Refine: recompute mean offset of all inliers around the winner
+    if best_offset is not None:
+        inlier_mask    = np.abs(offsets - best_offset) <= inlier_thresh_px
+        best_offset    = float(np.mean(offsets[inlier_mask]))
+
+        # Final minimum distance check after refinement
+        if best_offset < min_offset_px:
+            best_offset = None
+
+    return best_offset
+
+
+def detect_table_edges(image, approx_carpet, max_scan_px=120, n_samples=50,
+                       min_offset_px=15, inlier_thresh_px=10):
     hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
     h_img, w_img = image.shape[:2]
     pts = approx_carpet.reshape(-1, 2).astype(np.float64)
@@ -30,7 +59,6 @@ def detect_table_edges(image, approx_carpet, max_scan_px=80, n_samples=20):
     centroid = pts.mean(axis=0)
 
     def outward_normal(p1, p2):
-        """Unit normal pointing away from the carpet centroid."""
         edge = p2 - p1
         length = np.linalg.norm(edge)
         if length == 0:
@@ -43,28 +71,16 @@ def detect_table_edges(image, approx_carpet, max_scan_px=80, n_samples=20):
         return normal
 
     def is_table_zone(px, py):
-        """
-        Returns True while the pixel is still part of the table
-        (blue felt OR dark wood border).
-        Returns False when we've left the table entirely (background).
-        """
         if px < 0 or py < 0 or px >= w_img or py >= h_img:
             return False
         h_val, s_val, v_val = hsv[py, px]
-
-        # Blue felt
         if 95 <= h_val <= 125 and s_val >= 100 and v_val >= 40:
             return True
-
-        # Dark wood border: low saturation, mid-dark value, brownish hue
-        # Tune these if your table border has a different color
         if s_val < 80 and 30 <= v_val <= 180:
             return True
-
         return False
 
     def line_intersect(p1, d1, p2, d2):
-        """Intersection of two infinite lines (point + direction)."""
         cross = d1[0] * d2[1] - d1[1] * d2[0]
         if abs(cross) < 1e-10:
             return None
@@ -72,68 +88,69 @@ def detect_table_edges(image, approx_carpet, max_scan_px=80, n_samples=20):
         t = (diff[0] * d2[1] - diff[1] * d2[0]) / cross
         return p1 + t * d1
 
-    fitted_lines = []  # each entry: (point_on_line, direction_vector)
+    fitted_lines = []
+    debug_rays   = []
 
     for i in range(n):
         p1 = pts[i]
         p2 = pts[(i + 1) % n]
-        normal = outward_normal(p1, p2)
-
+        normal   = outward_normal(p1, p2)
         edge_dir = (p2 - p1) / np.linalg.norm(p2 - p1)
+        carpet_mid = (p1 + p2) / 2
 
-        # Sample n_samples points evenly along this edge
         transition_pts = []
-        for j in range(n_samples):
-            t = j / (n_samples - 1)
-            sample = p1 + t * (p2 - p1)
+        edge_rays      = []
 
-            # Walk outward along the normal until we leave the table zone
-            hit = None
+        for j in range(n_samples):
+            t      = j / (n_samples - 1)
+            sample = p1 + t * (p2 - p1)
+            hit    = None
+
             for step in range(1, max_scan_px + 1):
-                probe = sample + normal * step
+                probe  = sample + normal * step
                 px, py = int(round(probe[0])), int(round(probe[1]))
                 if not is_table_zone(px, py):
-                    hit = probe - normal  # step back one — last valid pixel
+                    hit = probe - normal
                     break
 
+            edge_rays.append((sample, hit))
             if hit is not None:
                 transition_pts.append(hit)
 
+        debug_rays.append(edge_rays)
+
         if len(transition_pts) < 2:
-            # Not enough hits — fall back to the carpet edge itself
-            fitted_lines.append((p1.copy(), edge_dir.copy()))
+            # Not enough hits — fall back to carpet edge + minimum offset
+            fallback_anchor = carpet_mid + normal * min_offset_px
+            fitted_lines.append((fallback_anchor, edge_dir))
             continue
 
-        # Fit a line through the transition points
-        # Project onto edge_dir axis, fit in the perpendicular direction
-        tp = np.array(transition_pts)
+        best_offset = fit_line_ransac(
+            transition_pts, edge_dir, normal, carpet_mid,
+            inlier_thresh_px=inlier_thresh_px,
+            min_offset_px=min_offset_px,
+        )
 
-        # Use PCA-style fit: fit the dominant direction of the point cloud
-        mean_pt = tp.mean(axis=0)
-        centered = tp - mean_pt
-        _, _, vt = np.linalg.svd(centered)
-        fit_dir = vt[0]  # first principal component = line direction
+        if best_offset is None:
+            # RANSAC found nothing valid — use minimum offset as fallback
+            best_offset = float(min_offset_px)
 
-        # Make sure direction is consistent with the original edge direction
-        if np.dot(fit_dir, edge_dir) < 0:
-            fit_dir = -fit_dir
-
-        fitted_lines.append((mean_pt, fit_dir))
+        new_anchor = carpet_mid + normal * best_offset
+        fitted_lines.append((new_anchor, edge_dir))
 
     if len(fitted_lines) != 4:
-        return None
+        return None, debug_rays
 
-    # Recompute 4 corners as intersections of adjacent fitted lines
     new_pts = []
     for i in range(4):
         p1, d1 = fitted_lines[i]
         p2, d2 = fitted_lines[(i + 1) % 4]
         pt = line_intersect(p1, d1, p2, d2)
         if pt is None:
-            return None
+            return None, debug_rays
         new_pts.append(pt)
 
-    return np.array(new_pts, dtype=np.int32).reshape(-1, 1, 2)
+    return np.array(new_pts, dtype=np.int32).reshape(-1, 1, 2), debug_rays
 
 def detect_table(image):
     """
@@ -231,10 +248,9 @@ def detect_table(image):
         box = cv2.boxPoints(rect)
         approx_carpet = np.int32(box).reshape(-1, 1, 2)
 
-    # Expand outward to capture the physical border of the table
-    # Scan for real table boundary instead of fixed pixel expansion
-    approx_expanded = detect_table_edges(image, approx_carpet,
-                                         max_scan_px=100, n_samples=100)
+    approx_expanded, debug_rays = detect_table_edges(
+        image, approx_carpet,
+    )
 
     # Fallback: if scanning failed, use the old fixed expansion
     if approx_expanded is None:
