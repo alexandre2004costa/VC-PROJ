@@ -2,16 +2,22 @@
 test_detect_table.py
 ────────────────────
 Standalone tester for the detect_table + detect_table_edges pipeline.
+Features a live trackbar panel so every parameter can be tuned in real time.
 
 Controls:
-  V          — cycle view  (RESULT → MASK → EDGES → SCAN_DEBUG)
-  N / →      — next image
-  P / ←      — previous image
-  +  / =     — increase border_expand_px by 5
-  -          — decrease border_expand_px by 5
-  [  / ]     — decrease / increase max_scan_px by 5
-  S          — save current view as PNG
-  Q / Esc    — quit
+  V        — cycle view  (RESULT → MASK → EDGES → SCAN DEBUG)
+  N / →    — next image
+  P / ←    — previous image
+  S        — save current view as PNG
+  Q / Esc  — quit
+
+Trackbars (live, no key needed):
+  border_expand   — fallback fixed expansion when scan fails
+  min_scan        — skip hits closer than this to the carpet edge
+  max_scan        — how far outward each ray travels
+  n_samples       — number of rays cast per edge
+  inlier_thresh   — RANSAC: how close a hit must be to the winning offset
+  min_offset      — RANSAC: minimum accepted offset from carpet edge
 
 Usage:
   python test_detect_table.py                     # uses current directory
@@ -27,42 +33,97 @@ import numpy as np
 
 
 # ── tuneable defaults ──────────────────────────────────────────────────────────
-DEFAULT_BORDER_EXPAND_PX = 30
-DEFAULT_MAX_SCAN_PX      = 80
-N_SAMPLES                = 20
+DEFAULTS = dict(
+    border_expand  = 30,
+    min_scan       = 5,
+    max_scan       = 80,
+    n_samples      = 20,
+    inlier_thresh  = 4,
+    min_offset     = 8,
+)
+
+WINDOW      = "detect_table_tester"
+CTRL_WINDOW = "controls"
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# Core detection (paste your latest versions here, or import from your module)
+# RANSAC line fitter
+# ══════════════════════════════════════════════════════════════════════════════
+
+def fit_line_ransac(points, normal, carpet_mid,
+                    inlier_thresh_px=4, min_offset_px=8, min_scan_px=5,
+                    n_iter=100):
+    """
+    Finds the outward offset (along `normal`) supported by the most hit points.
+
+    - Skips candidates closer than min_scan_px  (too close to carpet)
+    - Skips the winner if it is closer than min_offset_px after refinement
+    - Returns the refined mean offset, or None if nothing valid found.
+    """
+    if len(points) < 2:
+        return None
+
+    offsets = np.array([np.dot(p - carpet_mid, normal) for p in points])
+
+    # Only consider candidates beyond min_scan_px
+    valid_mask    = offsets >= min_scan_px
+    valid_offsets = offsets[valid_mask]
+
+    if len(valid_offsets) == 0:
+        return None
+
+    best_offset  = None
+    best_inliers = 0
+
+    for _ in range(n_iter):
+        candidate = float(np.random.choice(valid_offsets))
+        inliers   = int(np.sum(np.abs(offsets - candidate) <= inlier_thresh_px))
+        if inliers > best_inliers:
+            best_inliers = inliers
+            best_offset  = candidate
+
+    if best_offset is None:
+        return None
+
+    # Refine: mean of all inliers around the winner
+    inlier_mask = np.abs(offsets - best_offset) <= inlier_thresh_px
+    best_offset = float(np.mean(offsets[inlier_mask]))
+
+    if best_offset < min_offset_px:
+        return None
+
+    return best_offset
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Core detection
 # ══════════════════════════════════════════════════════════════════════════════
 
 def expand_polygon(approx, expand_px):
-    pts = approx.reshape(-1, 2).astype(np.float64)
-    n = len(pts)
+    pts      = approx.reshape(-1, 2).astype(np.float64)
+    n        = len(pts)
     centroid = pts.mean(axis=0)
 
     offset_edges = []
     for i in range(n):
-        p1 = pts[i]
-        p2 = pts[(i + 1) % n]
-        edge = p2 - p1
+        p1 = pts[i];  p2 = pts[(i + 1) % n]
+        edge   = p2 - p1
         length = np.linalg.norm(edge)
         if length == 0:
             continue
         edge_dir = edge / length
-        normal = np.array([-edge_dir[1], edge_dir[0]])
-        mid = (p1 + p2) / 2
+        normal   = np.array([-edge_dir[1], edge_dir[0]])
+        mid      = (p1 + p2) / 2
         if np.dot(normal, mid - centroid) < 0:
             normal = -normal
-        p1_off = p1 + normal * expand_px
-        offset_edges.append((p1_off, edge_dir))
+        offset_edges.append((p1 + normal * expand_px, edge_dir))
 
     def line_intersect(p1, d1, p2, d2):
-        cross = d1[0] * d2[1] - d1[1] * d2[0]
+        cross = d1[0]*d2[1] - d1[1]*d2[0]
         if abs(cross) < 1e-10:
             return None
         diff = p2 - p1
-        t = (diff[0] * d2[1] - diff[1] * d2[0]) / cross
+        t    = (diff[0]*d2[1] - diff[1]*d2[0]) / cross
         return p1 + t * d1
 
     new_pts = []
@@ -76,21 +137,23 @@ def expand_polygon(approx, expand_px):
     return np.array(new_pts, dtype=np.int32).reshape(-1, 1, 2)
 
 
-def detect_table_edges(image, approx_carpet, max_scan_px=80, n_samples=20):
-    hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+def detect_table_edges(image, approx_carpet,
+                        min_scan_px=5, max_scan_px=80, n_samples=20,
+                        min_offset_px=8, inlier_thresh_px=4):
+    hsv          = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
     h_img, w_img = image.shape[:2]
-    pts = approx_carpet.reshape(-1, 2).astype(np.float64)
-    n = len(pts)
-    centroid = pts.mean(axis=0)
+    pts          = approx_carpet.reshape(-1, 2).astype(np.float64)
+    n            = len(pts)
+    centroid     = pts.mean(axis=0)
 
     def outward_normal(p1, p2):
-        edge = p2 - p1
+        edge   = p2 - p1
         length = np.linalg.norm(edge)
         if length == 0:
             return np.array([0.0, 0.0])
         edge_dir = edge / length
-        normal = np.array([-edge_dir[1], edge_dir[0]])
-        mid = (p1 + p2) / 2
+        normal   = np.array([-edge_dir[1], edge_dir[0]])
+        mid      = (p1 + p2) / 2
         if np.dot(normal, mid - centroid) < 0:
             normal = -normal
         return normal
@@ -106,36 +169,38 @@ def detect_table_edges(image, approx_carpet, max_scan_px=80, n_samples=20):
         return False
 
     def line_intersect(p1, d1, p2, d2):
-        cross = d1[0] * d2[1] - d1[1] * d2[0]
+        cross = d1[0]*d2[1] - d1[1]*d2[0]
         if abs(cross) < 1e-10:
             return None
         diff = p2 - p1
-        t = (diff[0] * d2[1] - diff[1] * d2[0]) / cross
+        t    = (diff[0]*d2[1] - diff[1]*d2[0]) / cross
         return p1 + t * d1
 
-    fitted_lines  = []
-    # debug info: list of (sample_point, hit_point or None) per edge
-    debug_rays    = []
+    fitted_lines = []
+    debug_rays   = []
 
     for i in range(n):
-        p1 = pts[i]
-        p2 = pts[(i + 1) % n]
-        normal   = outward_normal(p1, p2)
-        edge_dir = (p2 - p1) / np.linalg.norm(p2 - p1)
+        p1         = pts[i]
+        p2         = pts[(i + 1) % n]
+        normal     = outward_normal(p1, p2)
+        edge_dir   = (p2 - p1) / np.linalg.norm(p2 - p1)
+        carpet_mid = (p1 + p2) / 2
 
         transition_pts = []
         edge_rays      = []
 
         for j in range(n_samples):
-            t      = j / (n_samples - 1)
+            t      = j / max(n_samples - 1, 1)
             sample = p1 + t * (p2 - p1)
             hit    = None
 
             for step in range(1, max_scan_px + 1):
-                probe = sample + normal * step
+                probe  = sample + normal * step
                 px, py = int(round(probe[0])), int(round(probe[1]))
                 if not is_table_zone(px, py):
-                    hit = probe - normal
+                    # Only count as a hit if beyond min_scan threshold
+                    if step > min_scan_px:
+                        hit = probe - normal
                     break
 
             edge_rays.append((sample, hit))
@@ -144,21 +209,21 @@ def detect_table_edges(image, approx_carpet, max_scan_px=80, n_samples=20):
 
         debug_rays.append(edge_rays)
 
-        if len(transition_pts) < 2:
-            fitted_lines.append((p1.copy(), edge_dir.copy()))
-            continue
+        best_offset = fit_line_ransac(
+            transition_pts, normal, carpet_mid,
+            inlier_thresh_px = inlier_thresh_px,
+            min_offset_px    = min_offset_px,
+            min_scan_px      = min_scan_px,
+        )
 
-        tp       = np.array(transition_pts)
-        mean_pt  = tp.mean(axis=0)
-        centered = tp - mean_pt
-        _, _, vt = np.linalg.svd(centered)
-        fit_dir  = vt[0]
-        if np.dot(fit_dir, edge_dir) < 0:
-            fit_dir = -fit_dir
+        if best_offset is None:
+            fitted_lines.append(None)   # signal: this edge failed
+        else:
+            new_anchor = carpet_mid + normal * best_offset
+            fitted_lines.append((new_anchor, edge_dir))
 
-        fitted_lines.append((mean_pt, fit_dir))
-
-    if len(fitted_lines) != 4:
+    # If any edge failed, fall back entirely
+    if any(fl is None for fl in fitted_lines):
         return None, debug_rays
 
     new_pts = []
@@ -173,7 +238,7 @@ def detect_table_edges(image, approx_carpet, max_scan_px=80, n_samples=20):
     return np.array(new_pts, dtype=np.int32).reshape(-1, 1, 2), debug_rays
 
 
-def detect_table(image, border_expand_px=30, max_scan_px=80):
+def detect_table(image, params):
     hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
 
     lower_blue = np.array([95, 140,  60])
@@ -207,9 +272,9 @@ def detect_table(image, border_expand_px=30, max_scan_px=80):
         M = cv2.moments(c)
         if M["m00"] == 0:
             continue
-        x    = int(M["m10"] / M["m00"])
-        y    = int(M["m01"] / M["m00"])
-        dist = np.sqrt((x - cx)**2 + (y - cy)**2)
+        x     = int(M["m10"] / M["m00"])
+        y     = int(M["m01"] / M["m00"])
+        dist  = np.sqrt((x - cx)**2 + (y - cy)**2)
         score = area - dist * 100
         if score > best_score:
             best_score   = score
@@ -218,8 +283,8 @@ def detect_table(image, border_expand_px=30, max_scan_px=80):
     if best_contour is None:
         return None, None, mask, []
 
-    hull         = cv2.convexHull(best_contour)
-    peri         = cv2.arcLength(hull, True)
+    hull          = cv2.convexHull(best_contour)
+    peri          = cv2.arcLength(hull, True)
     approx_carpet = None
 
     for i in range(1, 100):
@@ -237,11 +302,16 @@ def detect_table(image, border_expand_px=30, max_scan_px=80):
         approx_carpet = np.int32(box).reshape(-1, 1, 2)
 
     approx_expanded, debug_rays = detect_table_edges(
-        image, approx_carpet, max_scan_px=max_scan_px, n_samples=N_SAMPLES
+        image, approx_carpet,
+        min_scan_px      = params['min_scan'],
+        max_scan_px      = params['max_scan'],
+        n_samples        = params['n_samples'],
+        min_offset_px    = params['min_offset'],
+        inlier_thresh_px = params['inlier_thresh'],
     )
 
     if approx_expanded is None:
-        approx_expanded = expand_polygon(approx_carpet, border_expand_px)
+        approx_expanded = expand_polygon(approx_carpet, params['border_expand'])
 
     return approx_expanded, approx_carpet, mask, debug_rays
 
@@ -252,58 +322,54 @@ def detect_table(image, border_expand_px=30, max_scan_px=80):
 
 VIEW_NAMES = ["RESULT", "MASK", "EDGES", "SCAN DEBUG"]
 
-def put_text(img, text, pos, scale=0.55, color=(255, 255, 255), thickness=1):
-    cv2.putText(img, text, pos, cv2.FONT_HERSHEY_SIMPLEX, scale, (0,0,0), thickness+2)
-    cv2.putText(img, text, pos, cv2.FONT_HERSHEY_SIMPLEX, scale, color,   thickness)
+
+def put_text(img, text, pos, scale=0.52, color=(255, 255, 255), thickness=1):
+    cv2.putText(img, text, pos, cv2.FONT_HERSHEY_SIMPLEX, scale, (0, 0, 0), thickness + 2)
+    cv2.putText(img, text, pos, cv2.FONT_HERSHEY_SIMPLEX, scale, color,     thickness)
 
 
-def build_views(image, border_expand_px, max_scan_px):
-    table_quad, carpet_quad, mask, debug_rays = detect_table(
-        image, border_expand_px=border_expand_px, max_scan_px=max_scan_px
-    )
-
-    h, w = image.shape[:2]
+def build_views(image, params):
+    table_quad, carpet_quad, mask, debug_rays = detect_table(image, params)
 
     def draw_quads(img):
-        if table_quad is not None:
-            cv2.polylines(img, [table_quad],  True, (255,   0,   0), 2)   # blue  = table
+        if table_quad  is not None:
+            cv2.polylines(img, [table_quad],  True, (255,   0,   0), 2)
         if carpet_quad is not None:
-            cv2.polylines(img, [carpet_quad], True, (0,   255, 255), 2)   # yellow = carpet
+            cv2.polylines(img, [carpet_quad], True, (0,   255, 255), 2)
+
+    status = (f"border={params['border_expand']}  min_scan={params['min_scan']}  "
+              f"max_scan={params['max_scan']}  samples={params['n_samples']}  "
+              f"inlier={params['inlier_thresh']}  min_off={params['min_offset']}")
 
     # ── RESULT ─────────────────────────────────────────────────────────────────
     result = image.copy()
     draw_quads(result)
-    lines = [
-        f"VIEW: RESULT   [border={border_expand_px}px  scan={max_scan_px}px]",
-        f"Blue = table quad   Yellow = carpet quad",
-        f"V=view  N/P=img  +/-=border  [/]=scan  S=save  Q=quit",
-    ]
-    for i, ln in enumerate(lines):
-        put_text(result, ln, (10, 22 + i * 22))
+    put_text(result, "VIEW: RESULT  |  Blue=table quad   Yellow=carpet quad", (10, 22))
+    put_text(result, status, (10, 44), scale=0.42, color=(200, 200, 200))
+    put_text(result, "V=view  N/P=img  S=save  Q=quit  |  tune via trackbar window", (10, 64), scale=0.42)
 
     # ── MASK ───────────────────────────────────────────────────────────────────
     mask_bgr = cv2.cvtColor(mask, cv2.COLOR_GRAY2BGR)
     draw_quads(mask_bgr)
-    put_text(mask_bgr, "VIEW: MASK  — white = blue felt detected",   (10, 22))
-    put_text(mask_bgr, "Blue = table quad   Yellow = carpet quad",   (10, 44))
+    put_text(mask_bgr, "VIEW: MASK  |  white=felt detected  Blue=table  Yellow=carpet", (10, 22))
+    put_text(mask_bgr, status, (10, 44), scale=0.42, color=(200, 200, 200))
 
-    # ── EDGES (clean overlay) ──────────────────────────────────────────────────
+    # ── EDGES ──────────────────────────────────────────────────────────────────
     edges = image.copy()
     if carpet_quad is not None:
-        # fill carpet region semi-transparently
-        overlay = edges.copy()
-        cv2.fillPoly(overlay, [carpet_quad], (180, 120, 40))
-        cv2.addWeighted(overlay, 0.25, edges, 0.75, 0, edges)
+        ov = edges.copy()
+        cv2.fillPoly(ov, [carpet_quad], (180, 120, 40))
+        cv2.addWeighted(ov, 0.25, edges, 0.75, 0, edges)
     if table_quad is not None:
-        overlay2 = edges.copy()
-        cv2.fillPoly(overlay2, [table_quad], (40, 40, 200))
-        cv2.addWeighted(overlay2, 0.15, edges, 0.85, 0, edges)
+        ov2 = edges.copy()
+        cv2.fillPoly(ov2, [table_quad], (40, 40, 200))
+        cv2.addWeighted(ov2, 0.15, edges, 0.85, 0, edges)
     draw_quads(edges)
-    put_text(edges, "VIEW: EDGES  — carpet fill=brown  table fill=blue",  (10, 22))
-    put_text(edges, "Blue outline = detected table   Yellow = carpet",     (10, 44))
+    put_text(edges, "VIEW: EDGES  |  carpet=brown fill  table=blue fill", (10, 22))
+    put_text(edges, status, (10, 44), scale=0.42, color=(200, 200, 200))
 
     # ── SCAN DEBUG ─────────────────────────────────────────────────────────────
-    scan_dbg = image.copy()
+    scan_dbg    = image.copy()
     edge_colors = [(0, 200, 255), (255, 100, 0), (0, 255, 100), (200, 0, 255)]
     for edge_idx, edge_rays in enumerate(debug_rays):
         col = edge_colors[edge_idx % len(edge_colors)]
@@ -315,19 +381,44 @@ def build_views(image, border_expand_px, max_scan_px):
                 cv2.line(scan_dbg, (sx, sy), (hx, hy), col, 1)
                 cv2.circle(scan_dbg, (hx, hy), 3, (0, 255, 0), -1)
     draw_quads(scan_dbg)
-    legend = [
-        "VIEW: SCAN DEBUG  — coloured rays per edge",
-        "dot = sample pt   green circle = transition hit",
-        "Blue = final table quad   Yellow = carpet quad",
-    ]
-    for i, ln in enumerate(legend):
-        put_text(scan_dbg, ln, (10, 22 + i * 22))
+    put_text(scan_dbg, "VIEW: SCAN DEBUG  |  coloured rays per edge  green=transition hit", (10, 22))
+    put_text(scan_dbg, status, (10, 44), scale=0.42, color=(200, 200, 200))
 
     return result, mask_bgr, edges, scan_dbg
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# Main loop
+# Trackbar helpers
+# ══════════════════════════════════════════════════════════════════════════════
+
+def create_controls():
+    cv2.namedWindow(CTRL_WINDOW, cv2.WINDOW_NORMAL)
+    cv2.resizeWindow(CTRL_WINDOW, 500, 260)
+
+    # (trackbar label, default value, max value)
+    bars = [
+        ("border_expand",  DEFAULTS['border_expand'],  150),
+        ("min_scan",       DEFAULTS['min_scan'],        100),
+        ("max_scan",       DEFAULTS['max_scan'],        200),
+        ("n_samples",      DEFAULTS['n_samples'],        80),
+        ("inlier_thresh",  DEFAULTS['inlier_thresh'],    30),
+        ("min_offset",     DEFAULTS['min_offset'],      100),
+    ]
+    for name, default, maxval in bars:
+        cv2.createTrackbar(name, CTRL_WINDOW, default, maxval, lambda x: None)
+
+
+def read_params():
+    p = {name: cv2.getTrackbarPos(name, CTRL_WINDOW) for name in DEFAULTS}
+    # Guard: min_scan must be strictly less than max_scan
+    p['min_scan'] = max(1, p['min_scan'])
+    p['max_scan'] = max(p['min_scan'] + 1, p['max_scan'])
+    p['n_samples'] = max(2, p['n_samples'])
+    return p
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Image collection
 # ══════════════════════════════════════════════════════════════════════════════
 
 def collect_images(args):
@@ -345,6 +436,10 @@ def collect_images(args):
     return [a for a in args if os.path.isfile(a)]
 
 
+# ══════════════════════════════════════════════════════════════════════════════
+# Main loop
+# ══════════════════════════════════════════════════════════════════════════════
+
 def main():
     image_paths = collect_images(sys.argv[1:])
     if not image_paths:
@@ -352,66 +447,56 @@ def main():
         sys.exit(1)
 
     print(f"Found {len(image_paths)} image(s).")
-    print("Controls: V=cycle view  N/P=next/prev  +/-=border  [/]=scan  S=save  Q=quit")
+    print("Tune all parameters live in the 'controls' window.")
+    print("Keys: V=cycle view  N/P=next/prev  S=save  Q=quit")
 
-    img_idx          = 0
-    view_idx         = 0
-    border_expand_px = DEFAULT_BORDER_EXPAND_PX
-    max_scan_px      = DEFAULT_MAX_SCAN_PX
-    views            = None
-    needs_rebuild    = True
+    cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
+    cv2.resizeWindow(WINDOW, 1280, 720)
+    create_controls()
 
-    cv2.namedWindow("detect_table_tester", cv2.WINDOW_NORMAL)
-    cv2.resizeWindow("detect_table_tester", 1280, 720)
+    img_idx     = 0
+    view_idx    = 0
+    views       = None
+    last_params = None
+    image       = cv2.imread(image_paths[0])
 
     while True:
-        if needs_rebuild:
-            path  = image_paths[img_idx]
-            image = cv2.imread(path)
-            if image is None:
-                print(f"Could not read: {path}")
-                img_idx = (img_idx + 1) % len(image_paths)
-                continue
+        params = read_params()
 
-            print(f"[{img_idx+1}/{len(image_paths)}] {os.path.basename(path)}  "
-                  f"border={border_expand_px}  scan={max_scan_px}")
-
-            views         = build_views(image, border_expand_px, max_scan_px)
-            needs_rebuild = False
+        # Rebuild whenever params change (trackbar moved) or image changed
+        if params != last_params:
+            views       = build_views(image, params)
+            last_params = params.copy()
 
         display = views[view_idx]
-        title   = (f"[{img_idx+1}/{len(image_paths)}] {os.path.basename(image_paths[img_idx])} "
-                   f"— {VIEW_NAMES[view_idx]}")
-        cv2.setWindowTitle("detect_table_tester", title)
-        cv2.imshow("detect_table_tester", display)
+        title   = (f"[{img_idx+1}/{len(image_paths)}] "
+                   f"{os.path.basename(image_paths[img_idx])} — {VIEW_NAMES[view_idx]}")
+        cv2.setWindowTitle(WINDOW, title)
+        cv2.imshow(WINDOW, display)
 
         key = cv2.waitKey(30) & 0xFF
 
-        if key in (ord('q'), 27):           # Q / Esc — quit
+        if key in (ord('q'), 27):
             break
-        elif key == ord('v'):               # cycle view
+
+        elif key == ord('v'):
             view_idx = (view_idx + 1) % len(VIEW_NAMES)
-        elif key in (ord('n'), 83):         # next image  (83 = →)
-            img_idx       = (img_idx + 1) % len(image_paths)
-            needs_rebuild = True
-        elif key in (ord('p'), 81):         # prev image  (81 = ←)
-            img_idx       = (img_idx - 1) % len(image_paths)
-            needs_rebuild = True
-        elif key in (ord('+'), ord('=')):   # increase border
-            border_expand_px += 5
-            needs_rebuild = True
-        elif key == ord('-'):               # decrease border
-            border_expand_px = max(0, border_expand_px - 5)
-            needs_rebuild = True
-        elif key == ord(']'):               # increase scan range
-            max_scan_px  += 5
-            needs_rebuild = True
-        elif key == ord('['):               # decrease scan range
-            max_scan_px   = max(5, max_scan_px - 5)
-            needs_rebuild = True
-        elif key == ord('s'):               # save
+
+        elif key in (ord('n'), 83):
+            img_idx     = (img_idx + 1) % len(image_paths)
+            image       = cv2.imread(image_paths[img_idx])
+            last_params = None
+            print(f"[{img_idx+1}/{len(image_paths)}] {os.path.basename(image_paths[img_idx])}")
+
+        elif key in (ord('p'), 81):
+            img_idx     = (img_idx - 1) % len(image_paths)
+            image       = cv2.imread(image_paths[img_idx])
+            last_params = None
+            print(f"[{img_idx+1}/{len(image_paths)}] {os.path.basename(image_paths[img_idx])}")
+
+        elif key == ord('s'):
             fname = (f"save_{os.path.splitext(os.path.basename(image_paths[img_idx]))[0]}"
-                     f"_{VIEW_NAMES[view_idx].replace(' ','_')}.png")
+                     f"_{VIEW_NAMES[view_idx].replace(' ', '_')}.png")
             cv2.imwrite(fname, views[view_idx])
             print(f"Saved: {fname}")
 
