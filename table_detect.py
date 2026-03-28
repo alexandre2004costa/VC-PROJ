@@ -40,10 +40,151 @@ DEFAULTS = dict(
     n_samples      = 200,
     inlier_thresh  = 2,
     min_offset     = 8,
+    canny_low  = 30,
+    canny_high = 100,
+    method     = 0,
 )
 
 WINDOW      = "detect_table_tester"
 CTRL_WINDOW = "controls"
+
+def detect_table_edges_canny(image, approx_carpet,
+                              border_px_per_edge=None,
+                              min_scan_scale=0.3,
+                              max_scan_scale=1.8,
+                              canny_low=30,
+                              canny_high=100,
+                              n_samples=20,
+                              inlier_thresh_px=4):
+    """
+    Alternative to the ray-scan method.
+    For each carpet edge:
+      1. Build a mask that covers only the outward strip (min_scan → max_scan pixels wide)
+      2. Run Canny inside that strip
+      3. Collect edge pixels, RANSAC-fit a line through them
+      4. Intersect the 4 lines for the final quad
+    """
+    print("Running canny")
+    gray         = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    blurred      = cv2.GaussianBlur(gray, (5, 5), 0)
+    h_img, w_img = image.shape[:2]
+    pts          = approx_carpet.reshape(-1, 2).astype(np.float64)
+    n            = len(pts)
+    centroid     = pts.mean(axis=0)
+
+    if border_px_per_edge is None:
+        border_px_per_edge = estimate_border_px_per_edge(approx_carpet)
+
+    def outward_normal(p1, p2):
+        edge   = p2 - p1
+        length = np.linalg.norm(edge)
+        if length == 0:
+            return np.array([0.0, 0.0])
+        edge_dir = edge / length
+        normal   = np.array([-edge_dir[1], edge_dir[0]])
+        mid      = (p1 + p2) / 2
+        if np.dot(normal, mid - centroid) < 0:
+            normal = -normal
+        return normal
+
+    def line_intersect(p1, d1, p2, d2):
+        cross = d1[0]*d2[1] - d1[1]*d2[0]
+        if abs(cross) < 1e-10:
+            return None
+        diff = p2 - p1
+        t    = (diff[0]*d2[1] - diff[1]*d2[0]) / cross
+        return p1 + t * d1
+
+    fitted_lines = []
+    debug_strips = []   # for visualisation: (strip_mask, edge_pts) per edge
+
+    for i in range(n):
+        p1         = pts[i]
+        p2         = pts[(i + 1) % n]
+        normal     = outward_normal(p1, p2)
+        edge_dir   = (p2 - p1) / np.linalg.norm(p2 - p1)
+        carpet_mid = (p1 + p2) / 2
+
+        border_est = border_px_per_edge[i]
+        min_d = max(2,  int(border_est * min_scan_scale))
+        max_d = max(min_d + 5, int(border_est * max_scan_scale))
+
+        # ── Build a strip mask for this edge ──────────────────────────────────
+        # The strip covers pixels between min_d and max_d outward from the edge.
+        # We do this by creating two filled polygons (outer and inner offset of
+        # the edge) and subtracting.
+        strip_mask = np.zeros((h_img, w_img), dtype=np.uint8)
+
+        # Outer polygon: offset each vertex of THIS edge by max_d outward
+        outer = np.array([
+            p1 + normal * max_d,
+            p2 + normal * max_d,
+            p2 + normal * min_d,
+            p1 + normal * min_d,
+        ], dtype=np.int32)
+        cv2.fillPoly(strip_mask, [outer], 255)
+
+        # ── Run Canny inside the strip only ───────────────────────────────────
+        canny_full = cv2.Canny(blurred, canny_low, canny_high)
+        canny_strip = cv2.bitwise_and(canny_full, canny_full, mask=strip_mask)
+
+        # Collect edge pixel coordinates
+        edge_ys, edge_xs = np.where(canny_strip > 0)
+        debug_strips.append((strip_mask, canny_strip))
+
+        if len(edge_xs) < 5:
+            # No edge found — fall back to carpet edge + min_d
+            fallback = carpet_mid + normal * min_d
+            fitted_lines.append((fallback, edge_dir))
+            continue
+
+        edge_pts = np.column_stack([edge_xs, edge_ys]).astype(np.float64)
+
+        # ── RANSAC on the edge pixels ─────────────────────────────────────────
+        # Project each edge pixel onto the normal axis to get its offset
+        offsets = np.array([np.dot(p - carpet_mid, normal) for p in edge_pts])
+
+        best_offset  = None
+        best_inliers = 0
+
+        # Only consider pixels within our expected range
+        valid = (offsets >= min_d) & (offsets <= max_d)
+        valid_offsets = offsets[valid]
+
+        if len(valid_offsets) < 3:
+            fallback = carpet_mid + normal * min_d
+            fitted_lines.append((fallback, edge_dir))
+            continue
+
+        for _ in range(200):
+            candidate = float(np.random.choice(valid_offsets))
+            inliers   = int(np.sum(np.abs(offsets - candidate) <= inlier_thresh_px))
+            if inliers > best_inliers:
+                best_inliers = inliers
+                best_offset  = candidate
+
+        if best_offset is not None:
+            # Refine with mean of inliers
+            inlier_mask = np.abs(offsets - best_offset) <= inlier_thresh_px
+            best_offset = float(np.mean(offsets[inlier_mask]))
+
+        if best_offset is None or best_offset < min_d:
+            best_offset = float(min_d)
+
+        new_anchor = carpet_mid + normal * best_offset
+        fitted_lines.append((new_anchor, edge_dir))
+
+    # Intersect adjacent lines to get corners
+    new_pts = []
+    for i in range(4):
+        p1, d1 = fitted_lines[i]
+        p2, d2 = fitted_lines[(i + 1) % 4]
+        pt = line_intersect(p1, d1, p2, d2)
+        if pt is None:
+            return None, debug_strips
+        new_pts.append(pt)
+
+    return np.array(new_pts, dtype=np.int32).reshape(-1, 1, 2), debug_strips
 
 def get_blue_mask(hsv):
     """
@@ -479,6 +620,28 @@ def detect_table(image, params):
         box           = cv2.boxPoints(rect)
         approx_carpet = np.int32(box).reshape(-1, 1, 2)
 
+    border_px = estimate_border_px_per_edge(approx_carpet)
+
+    if params.get('method', 0) == 0:
+        approx_expanded, debug_rays = detect_table_edges(
+            image, approx_carpet,
+            n_samples        = params['n_samples'],
+            inlier_thresh_px = params['inlier_thresh'],
+            min_scan_scale   = params['min_scan_scale'] / 100.0,
+            max_scan_scale   = params['max_scan_scale'] / 100.0,
+        )
+    else:
+        approx_expanded, debug_rays = detect_table_edges_canny(
+            image, approx_carpet,
+            border_px_per_edge = border_px,
+            min_scan_scale     = params['min_scan_scale'] / 100.0,
+            max_scan_scale     = params['max_scan_scale'] / 100.0,
+            canny_low          = params['canny_low'],
+            canny_high         = params['canny_high'],
+            n_samples          = params['n_samples'],
+            inlier_thresh_px   = params['inlier_thresh'],
+        )
+        
     approx_expanded, debug_rays = detect_table_edges(
         image, approx_carpet,
         n_samples        = params['n_samples'],
@@ -506,7 +669,8 @@ def put_text(img, text, pos, scale=0.52, color=(255, 255, 255), thickness=1):
 
 
 def build_views(image, params):
-    table_quad, carpet_quad, mask, debug_rays = detect_table(image, params)
+    table_quad, carpet_quad, mask, debug_data = detect_table(image, params)
+    method = params.get('method', 0)
 
     def draw_quads(img):
         if table_quad  is not None:
@@ -549,9 +713,10 @@ def build_views(image, params):
     put_text(edges, status, (10, 44), scale=0.42, color=(200, 200, 200))
 
     # ── SCAN DEBUG ─────────────────────────────────────────────────────────────
-    scan_dbg    = image.copy()
+    scan_dbg = image.copy()
+
     edge_colors = [(0, 200, 255), (255, 100, 0), (0, 255, 100), (200, 0, 255)]
-    for edge_idx, edge_rays in enumerate(debug_rays):
+    for edge_idx, edge_rays in enumerate(debug_data):
         col = edge_colors[edge_idx % len(edge_colors)]
         for (sample, hit) in edge_rays:
             sx, sy = int(round(sample[0])), int(round(sample[1]))
@@ -560,7 +725,10 @@ def build_views(image, params):
                 hx, hy = int(round(hit[0])), int(round(hit[1]))
                 cv2.line(scan_dbg, (sx, sy), (hx, hy), col, 1)
                 cv2.circle(scan_dbg, (hx, hy), 3, (0, 255, 0), -1)
+    put_text(scan_dbg, "VIEW: SCAN DEBUG (Ray)  |  coloured rays  green=transition hit", (10, 22))
+
     draw_quads(scan_dbg)
+    put_text(scan_dbg, status, (10, 44), scale=0.42, color=(200, 200, 200))
     put_text(scan_dbg, "VIEW: SCAN DEBUG  |  coloured rays per edge  green=transition hit", (10, 22))
     put_text(scan_dbg, status, (10, 44), scale=0.42, color=(200, 200, 200))
 
@@ -573,16 +741,18 @@ def build_views(image, params):
 
 def create_controls():
     cv2.namedWindow(CTRL_WINDOW, cv2.WINDOW_NORMAL)
-    cv2.resizeWindow(CTRL_WINDOW, 500, 260)
+    cv2.resizeWindow(CTRL_WINDOW, 500, 300)
 
-    # (trackbar label, default value, max value)
     bars = [
         ("border_expand",  DEFAULTS['border_expand'],  150),
-        ("min_scan_scale",       DEFAULTS['min_scan_scale'],        100),
-        ("max_scan_scale",       DEFAULTS['max_scan_scale'],        300),
-        ("n_samples",      DEFAULTS['n_samples'],        200),
-        ("inlier_thresh",  DEFAULTS['inlier_thresh'],    30),
-        ("min_offset",     DEFAULTS['min_offset'],      100),
+        ("min_scan_scale", DEFAULTS['min_scan_scale'], 100),
+        ("max_scan_scale", DEFAULTS['max_scan_scale'], 300),
+        ("n_samples",      DEFAULTS['n_samples'],      100),
+        ("inlier_thresh",  DEFAULTS['inlier_thresh'],   30),
+        ("min_offset",     DEFAULTS['min_offset'],     100),
+        ("canny_low",      DEFAULTS['canny_low'],      300),
+        ("canny_high",     DEFAULTS['canny_high'],     300),
+        ("method",         DEFAULTS['method'],           1),  # 0=ray  1=canny
     ]
     for name, default, maxval in bars:
         cv2.createTrackbar(name, CTRL_WINDOW, default, maxval, lambda x: None)
@@ -590,9 +760,10 @@ def create_controls():
 
 def read_params():
     p = {name: cv2.getTrackbarPos(name, CTRL_WINDOW) for name in DEFAULTS}
-    p['min_scan_scale'] = max(1,  p['min_scan_scale'])
-    p['max_scan_scale'] = max(p['min_scan_scale'] + 10, p['max_scan_scale'])
-    p['n_samples']      = max(2,  p['n_samples'])
+    #p['min_scan_scale'] = max(1,  p['min_scan_scale'])
+    #p['max_scan_scale'] = max(p['min_scan_scale'] + 10, p['max_scan_scale'])
+    #p['n_samples']      = max(2,  p['n_samples'])
+    #p['canny_high']     = max(p['canny_low'] + 1, p['canny_high'])
     return p
 
 
