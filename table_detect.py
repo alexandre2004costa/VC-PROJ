@@ -45,6 +45,165 @@ DEFAULTS = dict(
 WINDOW      = "detect_table_tester"
 CTRL_WINDOW = "controls"
 
+def detect_carpet_quad(mask):
+    """
+    Fits a precise 4-sided quad to the carpet mask by:
+    1. Finding all white (felt) edge pixels on each of the 4 sides
+    2. Fitting a line through them using RANSAC-style robust fitting
+    3. Intersecting the 4 lines to get clean corners
+
+    This avoids approxPolyDP which gets distorted by pocket holes
+    and hull irregularities.
+    """
+    h, w = mask.shape[:2]
+
+    # Get all white pixel coordinates
+    ys, xs = np.where(mask > 0)
+    if len(xs) < 100:
+        return None
+
+    points = np.column_stack([xs, ys]).astype(np.float64)
+
+    def fit_edge_ransac(pts, axis, take_max, band_frac=0.15,
+                        n_iter=200, inlier_thresh=4):
+        """
+        Fits a line to the outermost edge pixels on one side.
+
+        axis=0 → left/right edges (vary in Y, fit X = f(Y))
+        axis=1 → top/bottom edges (vary in X, fit Y = f(X))
+        take_max → True for right/bottom edge, False for left/top
+
+        Strategy:
+        - Take only pixels in the outer band (band_frac of image size)
+          to focus on the actual edge, not the interior
+        - RANSAC: pick 2 random points, fit a line, count inliers
+        - Refine with least squares on all inliers
+        """
+        other = 1 - axis  # the axis we're fitting along
+
+        # Focus on the outer band of pixels on this side
+        vals      = pts[:, axis]
+        band_size = (vals.max() - vals.min()) * band_frac
+        if take_max:
+            band_mask = vals >= (vals.max() - band_size)
+        else:
+            band_mask = vals <= (vals.min() + band_size)
+
+        band_pts = pts[band_mask]
+        if len(band_pts) < 10:
+            band_pts = pts  # fallback: use all points
+
+        best_line    = None
+        best_inliers = 0
+
+        for _ in range(n_iter):
+            idx  = np.random.choice(len(band_pts), 2, replace=False)
+            p1, p2 = band_pts[idx[0]], band_pts[idx[1]]
+
+            # Skip if the two points are too close together
+            if abs(p2[other] - p1[other]) < 5:
+                continue
+
+            # Fit line: axis_val = slope * other_val + intercept
+            slope     = (p2[axis] - p1[axis]) / (p2[other] - p1[other])
+            intercept = p1[axis] - slope * p1[other]
+
+            # Count inliers: points close to this line
+            predicted = slope * band_pts[:, other] + intercept
+            dists     = np.abs(band_pts[:, axis] - predicted)
+            n_inliers = np.sum(dists <= inlier_thresh)
+
+            if n_inliers > best_inliers:
+                best_inliers = n_inliers
+                best_line    = (slope, intercept)
+
+        if best_line is None:
+            return None
+
+        # Refine: refit using all inliers across ALL points (not just band)
+        slope, intercept = best_line
+        predicted = slope * pts[:, other] + intercept
+        dists     = np.abs(pts[:, axis] - predicted)
+        inlier_mask = dists <= inlier_thresh * 2  # slightly looser for refine
+        if np.sum(inlier_mask) < 5:
+            return None
+
+        inlier_pts = pts[inlier_mask]
+        # Least-squares refit
+        A = np.column_stack([inlier_pts[:, other], np.ones(len(inlier_pts))])
+        b = inlier_pts[:, axis]
+        result, _, _, _ = np.linalg.lstsq(A, b, rcond=None)
+        slope, intercept = result
+
+        # Return as (point_on_line, direction_vector) for intersection math
+        if axis == 1:  # top/bottom: Y = slope*X + intercept
+            # direction along X axis
+            pt  = np.array([0.0,          intercept])
+            pt2 = np.array([1.0,          slope + intercept])
+        else:           # left/right: X = slope*Y + intercept
+            # direction along Y axis
+            pt  = np.array([intercept,    0.0])
+            pt2 = np.array([slope + intercept, 1.0])
+
+        direction = pt2 - pt
+        direction = direction / np.linalg.norm(direction)
+        return pt, direction
+
+    def line_intersect(p1, d1, p2, d2):
+        cross = d1[0]*d2[1] - d1[1]*d2[0]
+        if abs(cross) < 1e-10:
+            return None
+        diff = p2 - p1
+        t    = (diff[0]*d2[1] - diff[1]*d2[0]) / cross
+        return p1 + t * d1
+
+    # Fit all 4 edges
+    top    = fit_edge_ransac(points, axis=1, take_max=False)   # top: min Y
+    bottom = fit_edge_ransac(points, axis=1, take_max=True)    # bottom: max Y
+    left   = fit_edge_ransac(points, axis=0, take_max=False)   # left: min X
+    right  = fit_edge_ransac(points, axis=0, take_max=True)    # right: max X
+
+    if any(e is None for e in [top, bottom, left, right]):
+        return None
+
+    # Corners = intersections of adjacent edge lines
+    # top-left, top-right, bottom-right, bottom-left
+    tl = line_intersect(top[0],    top[1],    left[0],   left[1])
+    tr = line_intersect(top[0],    top[1],    right[0],  right[1])
+    br = line_intersect(bottom[0], bottom[1], right[0],  right[1])
+    bl = line_intersect(bottom[0], bottom[1], left[0],   left[1])
+
+    if any(c is None for c in [tl, tr, br, bl]):
+        return None
+
+    quad = np.array([tl, tr, br, bl], dtype=np.int32).reshape(-1, 1, 2)
+    return quad
+
+def get_blue_mask(hsv):
+    """
+    Multi-pass blue mask to handle broadcast lighting variation.
+    Corners are often darker/shadowed so we need a wider V range.
+    """
+    # Main felt: well-lit centre
+    mask1 = cv2.inRange(hsv,
+        np.array([90, 80,  40]),   # wider H, lower S, lower V
+        np.array([130, 255, 255]))
+
+    # Shadow zones: darker blue near corners/cushions
+    mask2 = cv2.inRange(hsv,
+        np.array([90, 40, 20]),    # very low S and V — shadowed felt
+        np.array([130, 180, 120]))
+
+    combined = cv2.bitwise_or(mask1, mask2)
+
+    # Remove low-saturation blobs that sneak in from mask2
+    # by requiring some connectivity with mask1
+    kernel_big = np.ones((15, 15), np.uint8)
+    mask1_dilated = cv2.dilate(mask1, kernel_big)
+    combined = cv2.bitwise_and(combined, mask1_dilated)
+
+    return combined
+
 
 # ══════════════════════════════════════════════════════════════════════════════
 # RANSAC line fitter
@@ -241,14 +400,14 @@ def detect_table_edges(image, approx_carpet,
 def detect_table(image, params):
     hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
 
-    lower_blue = np.array([95, 140,  60])
-    upper_blue = np.array([125, 255, 255])
-    mask       = cv2.inRange(hsv, lower_blue, upper_blue)
+    # ── Step 1: multi-pass mask ────────────────────────────────────────────────
+    mask = get_blue_mask(hsv)
 
-    kernel = np.ones((5, 5), np.uint8)
-    mask   = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
-    mask   = cv2.morphologyEx(mask, cv2.MORPH_OPEN,  kernel)
+    kernel = np.ones((7, 7), np.uint8)     # slightly bigger kernel helps corners
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel, iterations=2)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN,  kernel, iterations=1)
 
+    # ── Step 2: find best contour (unchanged) ──────────────────────────────────
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     if not contours:
         return None, None, mask, []
@@ -267,7 +426,7 @@ def detect_table(image, params):
         hull_area = cv2.contourArea(hull)
         if hull_area == 0:
             continue
-        if float(area) / hull_area < 0.75:
+        if float(area) / hull_area < 0.6:   # loosened from 0.75 — corners cause dips
             continue
         M = cv2.moments(c)
         if M["m00"] == 0:
@@ -283,13 +442,32 @@ def detect_table(image, params):
     if best_contour is None:
         return None, None, mask, []
 
-    hull          = cv2.convexHull(best_contour)
-    peri          = cv2.arcLength(hull, True)
+    # ── Step 3: fill convex hull → re-extract contour ─────────────────────────
+    # This recovers corner dropouts: draw the hull as a filled white region,
+    # then find its contour — gives a clean, gap-free outline of the felt area
+    hull = cv2.convexHull(best_contour)
+    hull_mask = np.zeros_like(mask)
+    cv2.fillPoly(hull_mask, [hull], 255)
+
+    # Intersect with a dilated version of the original mask to avoid
+    # pulling in background blobs that happen to be inside the hull
+    mask_dilated = cv2.dilate(mask, np.ones((21, 21), np.uint8))
+    hull_mask    = cv2.bitwise_and(hull_mask, mask_dilated)
+
+    # Re-find the single clean contour from the filled hull
+    contours2, _ = cv2.findContours(hull_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours2:
+        return None, None, mask, []
+    best_contour = max(contours2, key=cv2.contourArea)
+
+    # ── Step 4: approximate to 4 points (unchanged) ───────────────────────────
+    hull2         = cv2.convexHull(best_contour)
+    peri          = cv2.arcLength(hull2, True)
     approx_carpet = None
 
     for i in range(1, 100):
         epsilon     = (i * 0.005) * peri
-        approx_temp = cv2.approxPolyDP(hull, epsilon, True)
+        approx_temp = cv2.approxPolyDP(hull2, epsilon, True)
         if len(approx_temp) == 4:
             approx_carpet = approx_temp
             break
@@ -297,10 +475,11 @@ def detect_table(image, params):
             break
 
     if approx_carpet is None or len(approx_carpet) != 4:
-        rect          = cv2.minAreaRect(hull)
+        rect          = cv2.minAreaRect(hull2)
         box           = cv2.boxPoints(rect)
         approx_carpet = np.int32(box).reshape(-1, 1, 2)
 
+    # ── Step 5: scan for real table edges (unchanged) ─────────────────────────
     approx_expanded, debug_rays = detect_table_edges(
         image, approx_carpet,
         min_scan_px      = params['min_scan'],
