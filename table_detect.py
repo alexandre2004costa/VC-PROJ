@@ -35,10 +35,10 @@ import numpy as np
 # ── tuneable defaults ──────────────────────────────────────────────────────────
 DEFAULTS = dict(
     border_expand  = 30,
-    min_scan_scale = 30,   # × 0.01 → 0.30
-    max_scan_scale = 180,  # × 0.01 → 1.80
+    min_scan_scale = 45,   # × 0.01 → 0.30
+    max_scan_scale = 126,  # × 0.01 → 1.80
     n_samples      = 200,
-    inlier_thresh  = 4,
+    inlier_thresh  = 2,
     min_offset     = 8,
 )
 
@@ -172,48 +172,84 @@ BORDER_RATIO_LONG  = (TABLE_REAL["long"]["total"]  - TABLE_REAL["long"]["carpet"
 BORDER_RATIO_SHORT = (TABLE_REAL["short"]["total"] - TABLE_REAL["short"]["carpet"]) / (2 * TABLE_REAL["short"]["total"])
 # ≈ 0.139 and ≈ 0.245 respectively
 
-
 def estimate_border_px_per_edge(approx_carpet):
     """
-    For each of the 4 carpet edges, estimate the expected table border
-    thickness in pixels using the known physical ratio of a pool table.
+    Estimates the expected border thickness per edge, corrected for perspective.
 
-    Strategy:
-    - Measure the pixel length of each carpet edge
-    - Classify each edge as "long side" or "short side" based on relative length
-    - Apply the physical border ratio for that side:
-        border_px = edge_length_px * (border_ratio / (1 - border_ratio))
-      (this converts "fraction of carpet" to "pixels of border")
+    Key insight: opposite edges of the carpet are the SAME physical length,
+    but the far edge appears shorter in pixels due to foreshortening.
+    The border is also the same physical width on all sides, so the far edge's
+    border_px must be scaled down by the same foreshortening factor.
 
-    Returns:
-    - list of 4 floats: estimated border thickness in pixels per edge,
-      in the same order as the input quad vertices
+    Steps:
+    1. Pair up opposite edges (0-2 and 1-3)
+    2. For each pair, the LONGER one is nearer the camera (less foreshortened)
+    3. Classify pairs as long-side / short-side of the table
+    4. Compute border_px for the near edge using the physical ratio
+    5. Scale the far edge's border_px by (far_len / near_len)
     """
     pts = approx_carpet.reshape(-1, 2).astype(np.float64)
     n   = len(pts)
 
-    # Measure each edge length in pixels
     lengths = []
     for i in range(n):
         p1 = pts[i]
         p2 = pts[(i + 1) % n]
         lengths.append(np.linalg.norm(p2 - p1))
 
-    # Classify: the two longer edges are the long sides of the table
-    sorted_lengths = sorted(lengths, reverse=True)
-    long_threshold = (sorted_lengths[1] + sorted_lengths[2]) / 2  # midpoint between 2nd and 3rd
+    # Pair opposite edges: (0,2) and (1,3)
+    # Edge i goes from vertex i to vertex (i+1)%4
+    pair_A = (0, 2)  # edges 0 and 2 are opposite
+    pair_B = (1, 3)  # edges 1 and 3 are opposite
 
-    border_px_per_edge = []
-    for length in lengths:
-        if length >= long_threshold:
-            ratio = BORDER_RATIO_LONG
+    def border_for_pair(idx_a, idx_b):
+        len_a = lengths[idx_a]
+        len_b = lengths[idx_b]
+
+        # The longer edge is nearer (less foreshortened)
+        if len_a >= len_b:
+            near_idx, far_idx = idx_a, idx_b
+            near_len, far_len = len_a, len_b
         else:
-            ratio = BORDER_RATIO_SHORT
-        # Convert: if carpet = edge_len, then border = edge_len * ratio/(1-ratio)
-        border_px = length * (ratio / (1.0 - ratio))
-        border_px_per_edge.append(border_px)
+            near_idx, far_idx = idx_b, idx_a
+            near_len, far_len = len_b, len_a
 
-    return border_px_per_edge
+        # Foreshortening factor: how much smaller the far edge appears
+        foreshorten = far_len / near_len if near_len > 0 else 1.0
+
+        # Classify this pair as long or short side of the table
+        # The pair whose near edge is longer is the long side
+        return near_idx, far_idx, near_len, far_len, foreshorten
+
+    near_A, far_A, nlen_A, flen_A, fs_A = border_for_pair(*pair_A)
+    near_B, far_B, nlen_B, flen_B, fs_B = border_for_pair(*pair_B)
+
+    # Which pair is the long side of the table?
+    # The long side pair has the bigger near edge
+    if nlen_A >= nlen_B:
+        long_near,  long_far,  long_fs  = near_A, far_A,  fs_A
+        short_near, short_far, short_fs = near_B, far_B,  fs_B
+    else:
+        long_near,  long_far,  long_fs  = near_B, far_B,  fs_B
+        short_near, short_far, short_fs = near_A, far_A,  fs_A
+
+    # Compute border_px for near edges using physical ratio
+    # border_px = edge_len * (border_ratio / (1 - border_ratio))
+    long_near_border  = lengths[long_near]  * (BORDER_RATIO_LONG  / (1.0 - BORDER_RATIO_LONG))
+    short_near_border = lengths[short_near] * (BORDER_RATIO_SHORT / (1.0 - BORDER_RATIO_SHORT))
+
+    # Far edges: same physical border, but foreshortened
+    long_far_border  = long_near_border  * long_fs
+    short_far_border = short_near_border * short_fs
+
+    # Assemble result in original edge order
+    result = [0.0] * 4
+    result[long_near]  = long_near_border
+    result[long_far]   = long_far_border
+    result[short_near] = short_near_border
+    result[short_far]  = short_far_border
+
+    return result
 
 
 def detect_table_edges(image, approx_carpet,
