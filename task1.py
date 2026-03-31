@@ -2,8 +2,23 @@ import json
 import cv2
 import os
 import numpy as np
-from table import *
+from table import warp_table
 from ball import *
+from table_detect import detect_table
+from table import detect_table as detect_table_org
+
+FELT_H_MARGIN  = 8
+FELT_S_MARGIN  = 40
+FELT_V_MARGIN  = 50
+DARK_S_MAX     = 60
+DARK_V_MAX     = 25
+ERODE_TABLE    = 15
+MORPH_KERNEL   = 5
+AREA_MIN       = 150
+AREA_MAX       = 6000
+CIRCULARITY_MIN= 40
+ASPECT_MIN     = 25
+ASPECT_MAX     = 400
 
 def load_input(json_path):
     with open(json_path, "r") as f:
@@ -47,7 +62,19 @@ def process_image(image_path, debug_dir,
     if image is None:
         raise ValueError(f"Erro a carregar imagem: {image_path}")
 
-    table_quad, mask = detect_table(image)
+    params = dict(
+        border_expand  = 30,
+        min_scan_scale = 45,   # × 0.01 → 0.30
+        max_scan_scale = 126,  # × 0.01 → 1.80
+        n_samples      = 20,
+        inlier_thresh  = 2,
+        min_offset     = 8,
+        canny_low  = 30,
+        canny_high = 100,
+        method     = 0,
+    )
+    table_quad, _, mask, _ = detect_table(image, params)
+    #table_quad, _, mask = detect_table_org(image)
 
     base_name = os.path.basename(image_path)
     name, ext = os.path.splitext(base_name)
@@ -83,7 +110,7 @@ def process_image(image_path, debug_dir,
 
     cv2.imwrite(debug_path, debug_image)
     cv2.imwrite(mask_path, mask)
-    #cv2.imwrite(warped_path, warped_table)
+    cv2.imwrite(warped_path, warped_table)
 
     return {
         "image_path": image_path,
@@ -114,7 +141,19 @@ def main():
         print("Processing:", path)
 
         try:
-            res = process_image(path, debug_dir)
+            res = process_image(path, debug_dir,                        
+                           felt_h_margin  = FELT_H_MARGIN,
+                           felt_s_margin  = FELT_S_MARGIN,
+                           felt_v_margin  = FELT_V_MARGIN,
+                           dark_s_max     = DARK_S_MAX,
+                           dark_v_max     = DARK_V_MAX,
+                           erode_table    = ERODE_TABLE,
+                           morph_kernel   = MORPH_KERNEL,
+                           area_min       = AREA_MIN,
+                           area_max       = AREA_MAX,
+                           circularity_min= CIRCULARITY_MIN,
+                           aspect_min     = ASPECT_MIN,
+                           aspect_max     = ASPECT_MAX)
             results.append(res)
 
         except Exception as e:
