@@ -19,7 +19,8 @@ import numpy as np
 import os
 import sys
 import json
-from table import detect_table
+from table import detect_table as detect_table_org
+from table_detect import detect_table
 
 from ball import build_mask, filter_contours
 
@@ -204,7 +205,20 @@ def load_image(path):
         print(f"[WARN] Could not load: {path}")
         return
     state["image"]      = image
-    table_quad, carpet_quad, _       = detect_table(image)
+
+    detect_table_params = dict(
+        border_expand  = 30,
+        min_scan_scale = 45,   # × 0.01 → 0.30
+        max_scan_scale = 126,  # × 0.01 → 1.80
+        n_samples      = 200,
+        inlier_thresh  = 2,
+        min_offset     = 8,
+        canny_low  = 30,
+        canny_high = 100,
+        method     = 0,
+    )
+    
+    table_quad, carpet_quad, _, _      = detect_table(image, detect_table_params)
     state["table_quad"] = table_quad
     state['carpet_quad'] = carpet_quad
     status = "Table ✅" if table_quad is not None else "Table ❌ NOT FOUND"
