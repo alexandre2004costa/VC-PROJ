@@ -20,6 +20,7 @@ import os
 import sys
 import json
 from table import detect_table
+
 from ball import build_mask, filter_contours
 
 # ── View modes ────────────────────────────────────────────────────────────────

@@ -262,74 +262,51 @@ def detect_table(image):
 
 def order_points(pts):
     """
-    Ordena os 4 pontos de um polígono de forma robusta, lidando com 
-    ângulos de câmara laterais e perspetivas distorcidas.
-
-    A ordem final garantida é sempre:
-    [Canto Superior Esquerdo, Canto Superior Direito, Canto Inferior Direito, Canto Inferior Esquerdo]
-
-    Parâmetros:
-    - pts: array numpy com as coordenadas (x, y) dos 4 cantos detetados.
-
-    Retorna:
-    - rect: array numpy com os 4 pontos ordenados.
+    Ordena os 4 cantos usando ângulos polares em torno do centróide.
+    
+    Funciona em qualquer ângulo de câmara porque não depende de X/Y absolutos,
+    mas sim da posição angular relativa de cada ponto ao centro do quadrilátero.
+    
+    Ordem de saída: [Topo-Esquerda, Topo-Direita, Baixo-Direita, Baixo-Esquerda]
     """
-    rect = np.zeros((4, 2), dtype="float32")
+    pts = pts.astype("float32")
     
-    # 1. Ordenar todos os pontos com base na coordenada X (da esquerda para a direita)
-    xSorted = pts[np.argsort(pts[:, 0]), :]
-
-    # 2. Separar os dois pontos mais à esquerda e os dois mais à direita
-    leftMost = xSorted[:2, :]
-    rightMost = xSorted[2:, :]
-
-    # 3. Dos dois pontos da esquerda, o que tem menor Y (mais alto no ecrã) é o Topo-Esquerda
-    leftMost = leftMost[np.argsort(leftMost[:, 1]), :]
-    (tl, bl) = leftMost
-
-    # 4. Dos dois pontos da direita, o que tem menor Y é o Topo-Direita
-    rightMost = rightMost[np.argsort(rightMost[:, 1]), :]
-    (tr, br) = rightMost
-
-    # Atribuir à matriz final na ordem correta exigida pelo OpenCV
-    rect[0] = tl
-    rect[1] = tr
-    rect[2] = br
-    rect[3] = bl
-
-    return rect
+    # 1. Centróide do quadrilátero
+    center = pts.mean(axis=0)
     
+    # 2. Ângulo de cada ponto em relação ao centro (em radianos)
+    #    atan2 devolve ângulos de -π a π, começando às 3h (eixo X positivo)
+    angles = np.arctan2(pts[:, 1] - center[1], pts[:, 0] - center[0])
+    
+    # 3. Ordenar os pontos no sentido horário começando pelo que tem menor ângulo
+    #    (que em coordenadas de imagem — Y invertido — corresponde ao Topo-Direita)
+    sorted_idx = np.argsort(angles)
+    pts = pts[sorted_idx]
+    
+    # 4. Rodar o array até o Topo-Esquerda ficar na posição 0
+    #    O TL é o ponto com a menor soma X+Y (mais próximo da origem da imagem)
+    sums = pts.sum(axis=1)
+    tl_idx = np.argmin(sums)
+    pts = np.roll(pts, -tl_idx, axis=0)
+    
+    # Agora a ordem é garantidamente: [TL, TR, BR, BL]
+    return pts
 
 def warp_table(image, table_quad):
-    """
-    Aplica a Transformação de Perspetiva (Vista Top-Down) na imagem original,
-    recortando e endireitando apenas a zona de jogo da mesa.
-
-    Utiliza uma dimensão estática de 1000x500 píxeis para forçar a proporção real 
-    de uma mesa de bilhar (2 para 1). 
-    
-    Parâmetros:
-    - image: imagem original colorida.
-    - table_quad: array numpy com os 4 cantos da mesa detetados.
-
-    Retorna:
-    - warped: imagem final recortada e transformada (1000x500 píxeis).
-    """
     pts = table_quad.reshape(4, 2)
     rect = order_points(pts)
 
-    # Em vez de calcular largura/altura com geometria do ecrã, forçamos a
-    # perspetiva a assumir a dimensão real do objeto (2:1).
     maxWidth = 1000
     maxHeight = 500
 
+    # Maps corners to rotate the table 90 degrees clockwise into the 2:1 canvas
     dst = np.array([
-        [0, 0],
-        [maxWidth - 1, 0],
-        [maxWidth - 1, maxHeight - 1],
-        [0, maxHeight - 1]], dtype="float32")
+        [0, maxHeight - 1],            # Top-Left (image) -> Bottom-Left (warped)
+        [0, 0],                        # Top-Right (image) -> Top-Left (warped)
+        [maxWidth - 1, 0],             # Bottom-Right (image) -> Top-Right (warped)
+        [maxWidth - 1, maxHeight - 1]  # Bottom-Left (image) -> Bottom-Right (warped)
+    ], dtype="float32")
 
-    # Esta função agora vai "desfazer" a câmara sabendo que a mesa original tem de medir 1000x500
     M = cv2.getPerspectiveTransform(rect, dst)
     warped = cv2.warpPerspective(image, M, (maxWidth, maxHeight))
 
