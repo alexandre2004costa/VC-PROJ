@@ -48,169 +48,6 @@ DEFAULTS = dict(
 WINDOW      = "detect_table_tester"
 CTRL_WINDOW = "controls"
 
-def detect_table_edges_canny(image, approx_carpet,
-                              border_px_per_edge=None,
-                              min_scan_scale=0.3,
-                              max_scan_scale=1.8,
-                              canny_low=30,
-                              canny_high=100,
-                              n_samples=20,
-                              inlier_thresh_px=4):
-    """
-    Alternative to the ray-scan method.
-    For each carpet edge:
-      1. Build a mask that covers only the outward strip (min_scan → max_scan pixels wide)
-      2. Run Canny inside that strip
-      3. Collect edge pixels, RANSAC-fit a line through them
-      4. Intersect the 4 lines for the final quad
-    """
-    print("Running canny")
-    gray         = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-    blurred      = cv2.GaussianBlur(gray, (5, 5), 0)
-    h_img, w_img = image.shape[:2]
-    pts          = approx_carpet.reshape(-1, 2).astype(np.float64)
-    n            = len(pts)
-    centroid     = pts.mean(axis=0)
-
-    if border_px_per_edge is None:
-        border_px_per_edge = estimate_border_px_per_edge(approx_carpet)
-
-    def outward_normal(p1, p2):
-        edge   = p2 - p1
-        length = np.linalg.norm(edge)
-        if length == 0:
-            return np.array([0.0, 0.0])
-        edge_dir = edge / length
-        normal   = np.array([-edge_dir[1], edge_dir[0]])
-        mid      = (p1 + p2) / 2
-        if np.dot(normal, mid - centroid) < 0:
-            normal = -normal
-        return normal
-
-    def line_intersect(p1, d1, p2, d2):
-        cross = d1[0]*d2[1] - d1[1]*d2[0]
-        if abs(cross) < 1e-10:
-            return None
-        diff = p2 - p1
-        t    = (diff[0]*d2[1] - diff[1]*d2[0]) / cross
-        return p1 + t * d1
-
-    fitted_lines = []
-    debug_strips = []   # for visualisation: (strip_mask, edge_pts) per edge
-
-    for i in range(n):
-        p1         = pts[i]
-        p2         = pts[(i + 1) % n]
-        normal     = outward_normal(p1, p2)
-        edge_dir   = (p2 - p1) / np.linalg.norm(p2 - p1)
-        carpet_mid = (p1 + p2) / 2
-
-        border_est = border_px_per_edge[i]
-        min_d = max(2,  int(border_est * min_scan_scale))
-        max_d = max(min_d + 5, int(border_est * max_scan_scale))
-
-        # ── Build a strip mask for this edge ──────────────────────────────────
-        # The strip covers pixels between min_d and max_d outward from the edge.
-        # We do this by creating two filled polygons (outer and inner offset of
-        # the edge) and subtracting.
-        strip_mask = np.zeros((h_img, w_img), dtype=np.uint8)
-
-        # Outer polygon: offset each vertex of THIS edge by max_d outward
-        outer = np.array([
-            p1 + normal * max_d,
-            p2 + normal * max_d,
-            p2 + normal * min_d,
-            p1 + normal * min_d,
-        ], dtype=np.int32)
-        cv2.fillPoly(strip_mask, [outer], 255)
-
-        # ── Run Canny inside the strip only ───────────────────────────────────
-        canny_full = cv2.Canny(blurred, canny_low, canny_high)
-        canny_strip = cv2.bitwise_and(canny_full, canny_full, mask=strip_mask)
-
-        # Collect edge pixel coordinates
-        edge_ys, edge_xs = np.where(canny_strip > 0)
-        debug_strips.append((strip_mask, canny_strip))
-
-        if len(edge_xs) < 5:
-            # No edge found — fall back to carpet edge + min_d
-            fallback = carpet_mid + normal * min_d
-            fitted_lines.append((fallback, edge_dir))
-            continue
-
-        edge_pts = np.column_stack([edge_xs, edge_ys]).astype(np.float64)
-
-        # ── RANSAC on the edge pixels ─────────────────────────────────────────
-        # Project each edge pixel onto the normal axis to get its offset
-        offsets = np.array([np.dot(p - carpet_mid, normal) for p in edge_pts])
-
-        best_offset  = None
-        best_inliers = 0
-
-        # Only consider pixels within our expected range
-        valid = (offsets >= min_d) & (offsets <= max_d)
-        valid_offsets = offsets[valid]
-
-        if len(valid_offsets) < 3:
-            fallback = carpet_mid + normal * min_d
-            fitted_lines.append((fallback, edge_dir))
-            continue
-
-        for _ in range(200):
-            candidate = float(np.random.choice(valid_offsets))
-            inliers   = int(np.sum(np.abs(offsets - candidate) <= inlier_thresh_px))
-            if inliers > best_inliers:
-                best_inliers = inliers
-                best_offset  = candidate
-
-        if best_offset is not None:
-            # Refine with mean of inliers
-            inlier_mask = np.abs(offsets - best_offset) <= inlier_thresh_px
-            best_offset = float(np.mean(offsets[inlier_mask]))
-
-        if best_offset is None or best_offset < min_d:
-            best_offset = float(min_d)
-
-        new_anchor = carpet_mid + normal * best_offset
-        fitted_lines.append((new_anchor, edge_dir))
-
-    # Intersect adjacent lines to get corners
-    new_pts = []
-    for i in range(4):
-        p1, d1 = fitted_lines[i]
-        p2, d2 = fitted_lines[(i + 1) % 4]
-        pt = line_intersect(p1, d1, p2, d2)
-        if pt is None:
-            return None, debug_strips
-        new_pts.append(pt)
-
-    return np.array(new_pts, dtype=np.int32).reshape(-1, 1, 2), debug_strips
-
-def get_blue_mask(hsv):
-    """
-    Multi-pass blue mask to handle broadcast lighting variation.
-    Corners are often darker/shadowed so we need a wider V range.
-    """
-    # Main felt: well-lit centre
-    mask1 = cv2.inRange(hsv,
-        np.array([90, 80,  40]),   # wider H, lower S, lower V
-        np.array([130, 255, 255]))
-
-    # Shadow zones: darker blue near corners/cushions
-    mask2 = cv2.inRange(hsv,
-        np.array([90, 40, 20]),    # very low S and V — shadowed felt
-        np.array([130, 180, 120]))
-
-    combined = cv2.bitwise_or(mask1, mask2)
-
-    # Remove low-saturation blobs that sneak in from mask2
-    # by requiring some connectivity with mask1
-    kernel_big = np.ones((15, 15), np.uint8)
-    mask1_dilated = cv2.dilate(mask1, kernel_big)
-    combined = cv2.bitwise_and(combined, mask1_dilated)
-
-    return combined
-
 
 # ══════════════════════════════════════════════════════════════════════════════
 # RANSAC line fitter
@@ -509,10 +346,164 @@ def detect_table_edges(image, approx_carpet,
 
     return np.array(new_pts, dtype=np.int32).reshape(-1, 1, 2), debug_rays
 
+def get_edge_points_between(hull_pts, corner_a, corner_b, n_points=20):
+    """
+    From the convex hull point sequence, extract the actual hull points
+    that lie between two corners, instead of just drawing a straight line.
+    """
+    pts = hull_pts.reshape(-1, 2)
+    
+    # Find indices of the two corners in the hull
+    def nearest_idx(pt):
+        dists = np.linalg.norm(pts - pt, axis=1)
+        return np.argmin(dists)
+    
+    idx_a = nearest_idx(corner_a)
+    idx_b = nearest_idx(corner_b)
+    
+    # Extract points going from a → b (wrapping around if needed)
+    n = len(pts)
+    if idx_a <= idx_b:
+        segment = pts[idx_a:idx_b+1]
+    else:
+        segment = np.vstack([pts[idx_a:], pts[:idx_b+1]])
+    
+    return segment
+
+from table import order_points
+def build_full_quad_contour(approx_carpet, hull):
+    """
+    Rebuilds the table boundary using actual hull edges between corners,
+    instead of straight lines. This captures bowing/curved felt edges.
+    """
+    corners = order_points(approx_carpet.reshape(-1, 2))  # [TL, TR, BR, BL]
+    hull_pts = cv2.convexHull(hull, clockwise=False)
+    
+    # For each edge (TL→TR, TR→BR, BR→BL, BL→TL), get real hull points
+    full_contour = []
+    corner_pairs = [
+        (corners[0], corners[1]),  # top edge
+        (corners[1], corners[2]),  # right edge
+        (corners[2], corners[3]),  # bottom edge
+        (corners[3], corners[0]),  # left edge
+    ]
+    
+    for ca, cb in corner_pairs:
+        segment = get_edge_points_between(hull_pts, ca, cb)
+        full_contour.append(segment)
+    
+    return np.vstack(full_contour).reshape(-1, 1, 2).astype(np.int32)
+
+def find_table_contour(contours, image_shape):
+    h, w = image_shape[:2]
+    image_area = h * w
+    candidates = []
+
+    for c in contours:
+        area = cv2.contourArea(c)
+        
+        # Table should be a significant portion of the image
+        if area < image_area * 0.1 or area > image_area * 0.85:
+            continue
+
+        # Convexity check — table should be roughly convex
+        hull = cv2.convexHull(c)
+        hull_area = cv2.contourArea(hull)
+        if hull_area == 0:
+            continue
+        solidity = area / hull_area
+        if solidity < 0.7:  # noisy/irregular contours will fail this
+            continue
+
+        # Should be roughly centered in the image
+        M = cv2.moments(c)
+        if M["m00"] == 0:
+            continue
+        cx = M["m10"] / M["m00"]
+        cy = M["m01"] / M["m00"]
+        if cx < w * 0.2 or cx > w * 0.8:  # centroid too far left/right
+            continue
+
+        candidates.append((area, c))
+
+    if not candidates:
+        return None
+
+    # Largest passing candidate is the table
+    candidates.sort(key=lambda x: x[0], reverse=True)
+    return candidates[0][1]
+
+def contour_to_quad(contour):
+    # Get the convex hull and ONLY use these points for grouping and fitting.
+    # This acts like a rubber band, completely ignoring the inward dips of the pockets.
+    hull = cv2.convexHull(contour)
+    hull_pts = hull.reshape(-1, 2).astype(np.float32)
+
+    peri = cv2.arcLength(hull, True)
+    approx = cv2.approxPolyDP(hull, 0.02 * peri, True)
+
+    if len(approx) == 4:
+        guide = approx.reshape(4, 2)
+    else:
+        rect = cv2.minAreaRect(hull)
+        guide = cv2.boxPoints(rect)
+
+    # Group ONLY the outer hull points to their closest guide segment
+    sides = [[], [], [], []]
+    for p in hull_pts:
+        min_dist = float('inf')
+        best_side = 0
+        for i in range(4):
+            p1 = guide[i]
+            p2 = guide[(i + 1) % 4]
+            
+            line_vec = p2 - p1
+            line_len = np.linalg.norm(line_vec)
+            if line_len < 1e-6: continue
+
+            line_dir = line_vec / line_len
+            v = p - p1
+            t = np.dot(v, line_dir)
+            t = max(0, min(line_len, t)) 
+            closest_pt = p1 + t * line_dir
+            dist = np.linalg.norm(p - closest_pt)
+
+            if dist < min_dist:
+                min_dist = dist
+                best_side = i
+
+        sides[best_side].append(p)
+
+    lines = []
+    for s in sides:
+        # Standard L2 distance is fine now because the hull naturally excludes inner outliers
+        if len(s) >= 2: 
+            vx, vy, x0, y0 = cv2.fitLine(np.array(s), cv2.DIST_L2, 0, 0.01, 0.01)
+            lines.append((np.array([x0[0], y0[0]]), np.array([vx[0], vy[0]])))
+
+    if len(lines) != 4:
+        return np.int32(guide).reshape(-1, 1, 2)
+
+    # Intersect the 4 clean boundary lines to get sharp corners
+    corners = []
+    for i in range(4):
+        p1, d1 = lines[i]
+        p2, d2 = lines[(i + 1) % 4]
+
+        cross = d1[0] * d2[1] - d1[1] * d2[0]
+        if abs(cross) < 1e-8:
+            return np.int32(guide).reshape(-1, 1, 2)
+
+        diff = p2 - p1
+        t = (diff[0] * d2[1] - diff[1] * d2[0]) / cross
+        corners.append(p1 + t * d1)
+
+    return np.int32(corners).reshape(-1, 1, 2)
+
 def detect_table(image, params):
     hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
 
-    lower_blue = np.array([95, 140,  60])
+    lower_blue = np.array([90, 130,  50])
     upper_blue = np.array([125, 255, 255])
     mask       = cv2.inRange(hsv, lower_blue, upper_blue)
 
@@ -549,111 +540,32 @@ def detect_table(image, params):
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel_open)
 
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    if not contours:
-        return None, None, mask, []
+    table_contour = find_table_contour(contours, image.shape)
 
-    cx, cy = w // 2, h // 2
+    if table_contour is not None:
+        quad = contour_to_quad(table_contour)
+        quad_ordered = order_points(quad.reshape(-1, 2)).astype(np.int32)
 
-    best_contour = None
-    best_score   = -float('inf')
-
-    for c in contours:
-        area = cv2.contourArea(c)
-        if area < 8000:
-            continue
-        hull      = cv2.convexHull(c)
-        hull_area = cv2.contourArea(hull)
-        if hull_area == 0:
-            continue
-        if float(area) / hull_area < 0.75:
-            continue
-
-        # ── Sanity check: bounding rect should be roughly table-shaped ────────
-        # A pool table is always wider than tall (or close to it).
-        # If the bounding box is extremely tall and thin, it's a false positive
-        # (e.g. a banner blob merged with a side blob).
-        x_r, y_r, w_r, h_r = cv2.boundingRect(hull)
-        aspect = w_r / max(h_r, 1)
-        if aspect < 0.4 or aspect > 5.0:
-            continue
-
-        M = cv2.moments(c)
-        if M["m00"] == 0:
-            continue
-        x    = int(M["m10"] / M["m00"])
-        y    = int(M["m01"] / M["m00"])
-        dist = np.sqrt((x - cx)**2 + (y - cy)**2)
-        score = area - dist * 100
-        if score > best_score:
-            best_score   = score
-            best_contour = c
-
-    if best_contour is None:
-        return None, None, mask, []
-
-    hull          = cv2.convexHull(best_contour)
-    peri          = cv2.arcLength(hull, True)
-    approx_carpet = None
-
-    for i in range(1, 100):
-        epsilon     = (i * 0.005) * peri
-        approx_temp = cv2.approxPolyDP(hull, epsilon, True)
-        if len(approx_temp) == 4:
-            approx_carpet = approx_temp
-            break
-        elif len(approx_temp) < 4:
-            break
-
-    if approx_carpet is None or len(approx_carpet) != 4:
-        rect          = cv2.minAreaRect(hull)
-        box           = cv2.boxPoints(rect)
-        approx_carpet = np.int32(box).reshape(-1, 1, 2)
-
-    # ── Sanity check the carpet quad corners ──────────────────────────────────
-    # If any corner is outside the image bounds by more than a small margin,
-    # the quad is clearly wrong — fall back to minAreaRect
-    margin = 50
-    quad_pts = approx_carpet.reshape(-1, 2)
-    if (np.any(quad_pts[:, 0] < -margin) or np.any(quad_pts[:, 0] > w + margin) or
-        np.any(quad_pts[:, 1] < -margin) or np.any(quad_pts[:, 1] > h + margin)):
-        rect          = cv2.minAreaRect(hull)
-        box           = cv2.boxPoints(rect)
-        approx_carpet = np.int32(box).reshape(-1, 1, 2)
-
-    border_px = estimate_border_px_per_edge(approx_carpet)
-
-    if params.get('method', 0) == 0:
-        approx_expanded, debug_rays = detect_table_edges(
-            image, approx_carpet,
-            n_samples        = params['n_samples'],
-            inlier_thresh_px = params['inlier_thresh'],
-            min_scan_scale   = params['min_scan_scale'] / 100.0,
-            max_scan_scale   = params['max_scan_scale'] / 100.0,
-        )
     else:
-        approx_expanded, debug_rays = detect_table_edges_canny(
-            image, approx_carpet,
-            border_px_per_edge = border_px,
-            min_scan_scale     = params['min_scan_scale'] / 100.0,
-            max_scan_scale     = params['max_scan_scale'] / 100.0,
-            canny_low          = params['canny_low'],
-            canny_high         = params['canny_high'],
-            n_samples          = params['n_samples'],
-            inlier_thresh_px   = params['inlier_thresh'],
-        )
-        
+        print("Countour not found for image")
+        return None, None, None, None
+    #border_px = estimate_border_px_per_edge(quad_ordered)
+
+
     approx_expanded, debug_rays = detect_table_edges(
-        image, approx_carpet,
+        image, quad_ordered,
         n_samples        = params['n_samples'],
         inlier_thresh_px = params['inlier_thresh'],
         min_scan_scale   = params['min_scan_scale'] / 100.0,
         max_scan_scale   = params['max_scan_scale'] / 100.0,
     )
-
+        
     if approx_expanded is None:
-        approx_expanded = expand_polygon(approx_carpet, params['border_expand'])
+        approx_expanded = expand_polygon(quad_ordered, params['border_expand'])
 
-    return approx_expanded, approx_carpet, mask, debug_rays
+    return approx_expanded, quad_ordered, mask, debug_rays
+
+
 
 
 # ══════════════════════════════════════════════════════════════════════════════
