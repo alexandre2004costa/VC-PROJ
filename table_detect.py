@@ -30,14 +30,15 @@ import os
 import glob
 import cv2
 import numpy as np
-
+from table import order_points
+import math
 
 # ── tuneable defaults ──────────────────────────────────────────────────────────
 DEFAULTS = dict(
     border_expand  = 30,
-    min_scan_scale = 45,   # × 0.01 → 0.30
-    max_scan_scale = 126,  # × 0.01 → 1.80
-    n_samples      = 200,
+    min_scan_scale = 15,   # × 0.01 → 0.30
+    max_scan_scale = 150,  # × 0.01 → 1.80
+    n_samples      = 400,
     inlier_thresh  = 2,
     min_offset     = 8,
     canny_low  = 30,
@@ -52,6 +53,48 @@ CTRL_WINDOW = "controls"
 # ══════════════════════════════════════════════════════════════════════════════
 # RANSAC line fitter
 # ══════════════════════════════════════════════════════════════════════════════
+def fit_line_with_fallback(transition_pts, carpet_p1, carpet_p2, inlier_thresh=8.0, parallel_min_ratio=0.7):
+    pts = np.array(transition_pts, dtype=np.float64)
+    n = len(pts)
+    if n < 2:
+        return None, None
+
+    # --- PHASE 1: FIND POINTS ALIGNED WITH CARPET ---
+    carpet_dir = carpet_p2 - carpet_p1
+    carpet_len = np.linalg.norm(carpet_dir)
+    
+    if carpet_len > 1e-6:
+        # 1. Normalize the 'guide' direction from the carpet
+        d_guide = carpet_dir / carpet_len
+        normal_guide = np.array([-d_guide[1], d_guide[0]])
+        
+        # 2. Calculate offsets to find the 'consensus' rail position
+        offsets = pts @ normal_guide
+        best_offset = np.median(offsets)
+        
+        # 3. Create a mask for points that follow the carpet's general flow
+        dists = np.abs(offsets - best_offset)
+        mask_parallel = dists < inlier_thresh
+        inlier_pts = pts[mask_parallel]
+        
+        # 4. Evaluate if we have enough points to trust this 'rail'
+        print(f"Parallel inliers: {len(inlier_pts)} / {n}  (ratio: {len(inlier_pts)/n:.2f})")
+        if len(inlier_pts) / n >= parallel_min_ratio:
+            # --- THE KEY CHANGE ---
+            # We don't return d_guide. We calculate a new direction 
+            # based ONLY on the points that survived the parallel filter.
+            vx, vy, x0, y0 = cv2.fitLine(inlier_pts.astype(np.float32), cv2.DIST_L2, 0, 0.01, 0.01)
+            
+            refined_anchor = np.array([x0[0], y0[0]])
+            refined_dir = np.array([vx[0], vy[0]])
+            
+            return (refined_anchor, refined_dir), inlier_pts
+
+    # --- PHASE 2: FALLBACK ---
+    # If the points don't cluster parallel to the carpet at all, 
+    # run your original RANSAC to look for ANY line.
+    return fit_line_from_hits_ransac(transition_pts, inlier_thresh=inlier_thresh)
+
 
 def fit_line_ransac(points, normal, carpet_mid,
                     inlier_thresh_px=4, min_offset_px=8, min_scan_px=5,
@@ -150,110 +193,69 @@ BORDER_RATIO_LONG  = (TABLE_REAL["long"]["total"]  - TABLE_REAL["long"]["carpet"
 BORDER_RATIO_SHORT = (TABLE_REAL["short"]["total"] - TABLE_REAL["short"]["carpet"]) / (2 * TABLE_REAL["short"]["total"])
 # ≈ 0.139 and ≈ 0.245 respectively
 
-def estimate_border_px_per_edge(approx_carpet):
-    """
-    Estimates the expected border thickness per edge, corrected for perspective.
+def estimate_border_px_per_edge(shape, approx_carpet):
+    return [
+        np.linalg.norm(approx_carpet[(i + 1) % 4] - approx_carpet[i]) * (BORDER_RATIO_LONG if i % 2 == 0 else BORDER_RATIO_SHORT)
+        for i in range(4)
+    ]
 
-    Key insight: opposite edges of the carpet are the SAME physical length,
-    but the far edge appears shorter in pixels due to foreshortening.
-    The border is also the same physical width on all sides, so the far edge's
-    border_px must be scaled down by the same foreshortening factor.
+def fit_line_from_hits_ransac(transition_pts, n_iter=500, inlier_thresh=4.0):
+    pts = np.array(transition_pts, dtype=np.float64)
+    n = len(pts)
+    if n < 2:
+        return None, None # Return None for the mask too
 
-    Steps:
-    1. Pair up opposite edges (0-2 and 1-3)
-    2. For each pair, the LONGER one is nearer the camera (less foreshortened)
-    3. Classify pairs as long-side / short-side of the table
-    4. Compute border_px for the near edge using the physical ratio
-    5. Scale the far edge's border_px by (far_len / near_len)
-    """
-    pts = approx_carpet.reshape(-1, 2).astype(np.float64)
-    n   = len(pts)
+    best_line = None
+    best_count = 0
+    best_mask = None
 
-    lengths = []
-    for i in range(n):
-        p1 = pts[i]
-        p2 = pts[(i + 1) % n]
-        lengths.append(np.linalg.norm(p2 - p1))
+    for _ in range(n_iter):
+        i, j = np.random.choice(n, 2, replace=False)
+        p1, p2 = pts[i], pts[j]
+        d = p2 - p1
+        length = np.linalg.norm(d)
+        if length < 1e-6: continue
+        d /= length
+        normal = np.array([-d[1], d[0]])
 
-    # Pair opposite edges: (0,2) and (1,3)
-    # Edge i goes from vertex i to vertex (i+1)%4
-    pair_A = (0, 2)  # edges 0 and 2 are opposite
-    pair_B = (1, 3)  # edges 1 and 3 are opposite
+        dists = np.abs((pts - p1) @ normal)
+        mask = dists < inlier_thresh
+        inliers = np.sum(mask)
 
-    def border_for_pair(idx_a, idx_b):
-        len_a = lengths[idx_a]
-        len_b = lengths[idx_b]
+        if inliers > best_count:
+            best_count = inliers
+            best_mask = mask
+            inlier_pts = pts[mask]
+            mean = inlier_pts.mean(axis=0)
+            _, _, vt = np.linalg.svd(inlier_pts - mean)
+            best_line = (mean, vt[0])
 
-        # The longer edge is nearer (less foreshortened)
-        if len_a >= len_b:
-            near_idx, far_idx = idx_a, idx_b
-            near_len, far_len = len_a, len_b
-        else:
-            near_idx, far_idx = idx_b, idx_a
-            near_len, far_len = len_b, len_a
-
-        # Foreshortening factor: how much smaller the far edge appears
-        foreshorten = far_len / near_len if near_len > 0 else 1.0
-
-        # Classify this pair as long or short side of the table
-        # The pair whose near edge is longer is the long side
-        return near_idx, far_idx, near_len, far_len, foreshorten
-
-    near_A, far_A, nlen_A, flen_A, fs_A = border_for_pair(*pair_A)
-    near_B, far_B, nlen_B, flen_B, fs_B = border_for_pair(*pair_B)
-
-    # Which pair is the long side of the table?
-    # The long side pair has the bigger near edge
-    if nlen_A >= nlen_B:
-        long_near,  long_far,  long_fs  = near_A, far_A,  fs_A
-        short_near, short_far, short_fs = near_B, far_B,  fs_B
-    else:
-        long_near,  long_far,  long_fs  = near_B, far_B,  fs_B
-        short_near, short_far, short_fs = near_A, far_A,  fs_A
-
-    # Compute border_px for near edges using physical ratio
-    # border_px = edge_len * (border_ratio / (1 - border_ratio))
-    long_near_border  = lengths[long_near]  * (BORDER_RATIO_LONG  / (1.0 - BORDER_RATIO_LONG))
-    short_near_border = lengths[short_near] * (BORDER_RATIO_SHORT / (1.0 - BORDER_RATIO_SHORT))
-
-    # Far edges: same physical border, but foreshortened
-    long_far_border  = long_near_border  * long_fs
-    short_far_border = short_near_border * short_fs
-
-    # Assemble result in original edge order
-    result = [0.0] * 4
-    result[long_near]  = long_near_border
-    result[long_far]   = long_far_border
-    result[short_near] = short_near_border
-    result[short_far]  = short_far_border
-
-    return result
-
+    if best_count < 2:
+        return None, None
+        
+    # Return both the line and the points used to make it
+    return best_line, pts[best_mask]
 
 def detect_table_edges(image, approx_carpet,
-                        n_samples=20,
-                        inlier_thresh_px=4,
-                        min_scan_scale=0.3,   # min_scan = border_px * this
-                        max_scan_scale=1.8,   # max_scan = border_px * this
-                        # legacy overrides — set to None to use auto
-                        min_scan_px=None,
-                        max_scan_px=None):
-    """
-    Same as before, but min/max scan range is now computed per edge
-    from the physical border ratio unless explicit overrides are passed.
-    """
+                       n_samples=20,
+                       inlier_thresh_px=4,
+                       min_scan_scale=0.3,
+                       max_scan_scale=1.8,
+                       min_scan_px=None,
+                       max_scan_px=None):
+    
     hsv          = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
     h_img, w_img = image.shape[:2]
     pts          = approx_carpet.reshape(-1, 2).astype(np.float64)
     n            = len(pts)
     centroid     = pts.mean(axis=0)
 
-    # Per-edge border estimate
-    border_px_per_edge = estimate_border_px_per_edge(approx_carpet)
-
+    border_px_per_edge = estimate_border_px_per_edge(image.shape[:2], approx_carpet)
+    
+    print("Estimated border pixels per edge:", border_px_per_edge)
     def outward_normal(p1, p2):
-        edge   = p2 - p1
-        length = np.linalg.norm(edge)
+        edge     = p2 - p1
+        length   = np.linalg.norm(edge)
         if length == 0:
             return np.array([0.0, 0.0])
         edge_dir = edge / length
@@ -288,11 +290,9 @@ def detect_table_edges(image, approx_carpet,
         p1         = pts[i]
         p2         = pts[(i + 1) % n]
         normal     = outward_normal(p1, p2)
-        edge_dir   = (p2 - p1) / np.linalg.norm(p2 - p1)
         carpet_mid = (p1 + p2) / 2
 
-        # ── Per-edge scan range ────────────────────────────────────────────────
-        border_est = border_px_per_edge[i]
+        border_est    = border_px_per_edge[i]
         edge_min_scan = int(min_scan_px) if min_scan_px is not None \
                         else max(2, int(border_est * min_scan_scale))
         edge_max_scan = int(max_scan_px) if max_scan_px is not None \
@@ -305,7 +305,12 @@ def detect_table_edges(image, approx_carpet,
             t      = j / max(n_samples - 1, 1)
             sample = p1 + t * (p2 - p1)
             hit    = None
+            predicted = border_px_per_edge[i]
 
+            inner_pt = sample + normal * predicted
+
+            #cv2.circle(image, tuple(sample.astype(int)), 2, (255, 0, 0), -1)      # blue = carpet edge
+            #cv2.circle(image, tuple(inner_pt.astype(int)), 2, (0, 0, 255), -1)   # red = predicted border
             for step in range(1, edge_max_scan + 1):
                 probe  = sample + normal * step
                 px, py = int(round(probe[0])), int(round(probe[1]))
@@ -319,18 +324,37 @@ def detect_table_edges(image, approx_carpet,
                 transition_pts.append(hit)
 
         debug_rays.append(edge_rays)
+        
+        # ── Key change: free RANSAC line through hit points, no parallelism ──
+        # Inside detect_table_edges loop:
+        if len(transition_pts) >= 2:
+            # We pass p1 and p2 (the current carpet corners) to define the parallel direction
+            line, inliers = fit_line_with_fallback(
+                transition_pts, 
+                carpet_p1=p1, 
+                carpet_p2=p2, 
+                inlier_thresh=inlier_thresh_px,
+                #parallel_min_ratio=0.7 # Requires 70% of hits to align to carpet orientation
+            )
+            
+            if inliers is not None:
+                for pt in inliers:
+                    cv2.circle(image, (int(pt[0]), int(pt[1])), 3, (0, 255, 0), -1)
+        
+        # --- Visualization Block ---
+        if line is not None:
+            p_line, d_line = line
+            # Define two points very far apart along the direction vector
+            # This simulates an "infinite" line
+            scale = 2000 
+            pt1 = (p_line + d_line * scale).astype(int)
+            pt2 = (p_line - d_line * scale).astype(int)
+            
+            # Use a different color for each side (B, G, R, Yellow)
+            colors = [(255, 0, 0), (0, 255, 0), (0, 0, 255), (0, 255, 255)]
+            cv2.line(image, tuple(pt1), tuple(pt2), colors[i], 2)
 
-        best_offset = fit_line_ransac(
-            transition_pts, normal, carpet_mid,
-            inlier_thresh_px = inlier_thresh_px,
-            min_offset_px    = edge_min_scan,
-            min_scan_px      = edge_min_scan,
-        )
-
-        if best_offset is None:
-            fitted_lines.append(None)
-        else:
-            fitted_lines.append((carpet_mid + normal * best_offset, edge_dir))
+        fitted_lines.append(line)
 
     if any(fl is None for fl in fitted_lines):
         return None, debug_rays
@@ -345,54 +369,6 @@ def detect_table_edges(image, approx_carpet,
         new_pts.append(pt)
 
     return np.array(new_pts, dtype=np.int32).reshape(-1, 1, 2), debug_rays
-
-def get_edge_points_between(hull_pts, corner_a, corner_b, n_points=20):
-    """
-    From the convex hull point sequence, extract the actual hull points
-    that lie between two corners, instead of just drawing a straight line.
-    """
-    pts = hull_pts.reshape(-1, 2)
-    
-    # Find indices of the two corners in the hull
-    def nearest_idx(pt):
-        dists = np.linalg.norm(pts - pt, axis=1)
-        return np.argmin(dists)
-    
-    idx_a = nearest_idx(corner_a)
-    idx_b = nearest_idx(corner_b)
-    
-    # Extract points going from a → b (wrapping around if needed)
-    n = len(pts)
-    if idx_a <= idx_b:
-        segment = pts[idx_a:idx_b+1]
-    else:
-        segment = np.vstack([pts[idx_a:], pts[:idx_b+1]])
-    
-    return segment
-
-from table import order_points
-def build_full_quad_contour(approx_carpet, hull):
-    """
-    Rebuilds the table boundary using actual hull edges between corners,
-    instead of straight lines. This captures bowing/curved felt edges.
-    """
-    corners = order_points(approx_carpet.reshape(-1, 2))  # [TL, TR, BR, BL]
-    hull_pts = cv2.convexHull(hull, clockwise=False)
-    
-    # For each edge (TL→TR, TR→BR, BR→BL, BL→TL), get real hull points
-    full_contour = []
-    corner_pairs = [
-        (corners[0], corners[1]),  # top edge
-        (corners[1], corners[2]),  # right edge
-        (corners[2], corners[3]),  # bottom edge
-        (corners[3], corners[0]),  # left edge
-    ]
-    
-    for ca, cb in corner_pairs:
-        segment = get_edge_points_between(hull_pts, ca, cb)
-        full_contour.append(segment)
-    
-    return np.vstack(full_contour).reshape(-1, 1, 2).astype(np.int32)
 
 def find_table_contour(contours, image_shape):
     h, w = image_shape[:2]
@@ -549,8 +525,7 @@ def detect_table(image, params):
     else:
         print("Countour not found for image")
         return None, None, None, None
-    #border_px = estimate_border_px_per_edge(quad_ordered)
-
+    
 
     approx_expanded, debug_rays = detect_table_edges(
         image, quad_ordered,
@@ -559,7 +534,7 @@ def detect_table(image, params):
         min_scan_scale   = params['min_scan_scale'] / 100.0,
         max_scan_scale   = params['max_scan_scale'] / 100.0,
     )
-        
+
     if approx_expanded is None:
         approx_expanded = expand_polygon(quad_ordered, params['border_expand'])
 
@@ -659,7 +634,7 @@ def create_controls():
         ("border_expand",  DEFAULTS['border_expand'],  150),
         ("min_scan_scale", DEFAULTS['min_scan_scale'], 100),
         ("max_scan_scale", DEFAULTS['max_scan_scale'], 300),
-        ("n_samples",      DEFAULTS['n_samples'],      100),
+        ("n_samples",      DEFAULTS['n_samples'],      1000),
         ("inlier_thresh",  DEFAULTS['inlier_thresh'],   30),
         ("min_offset",     DEFAULTS['min_offset'],     100),
         ("canny_low",      DEFAULTS['canny_low'],      300),
