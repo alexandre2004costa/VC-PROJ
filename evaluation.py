@@ -111,6 +111,8 @@ def compute_iou(boxA, boxB):
 def evaluate_image(image_path, gt_boxes_info, debug_dir, iou_threshold=0.3):
 
     image = cv2.imread(image_path)
+    if image is None:
+        raise ValueError(f"Failed to load image: {image_path}")
     name  = os.path.splitext(os.path.basename(image_path))[0]
 
     # Filter out Dots — we don't care about them
@@ -235,7 +237,11 @@ def evaluate_dataset(images_dir, coco_json_path, debug_dir, iou_threshold=0.3):
         if not gt_boxes:
             continue
 
-        r = evaluate_image(image_path, gt_boxes, debug_dir, iou_threshold)
+        try:
+            r = evaluate_image(image_path, gt_boxes, debug_dir, iou_threshold)
+        except Exception as e:
+            print(f"  [ERROR] {fname}: {e}")
+            continue
 
         total_tp += r["tp"]
         total_fp += r["fp"]
