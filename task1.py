@@ -75,9 +75,15 @@ def process_image(image_path, debug_dir,
         method     = 0,
     )
     table_quad, carpet_quad, mask, _ = detect_table(image.copy(), params)
+    if table_quad is None or len(table_quad) != 4:
+        fallback_table_quad, fallback_carpet_quad, fallback_mask = detect_table_org(image.copy())
+        if fallback_table_quad is not None and len(fallback_table_quad) == 4:
+            table_quad = fallback_table_quad
+            carpet_quad = fallback_carpet_quad
+            mask = fallback_mask
+
     if mask is None:
         mask = np.zeros(image.shape[:2], dtype=np.uint8)
-    #table_quad, _, mask = detect_table_org(image)
 
     base_name = os.path.basename(image_path)
     name, ext = os.path.splitext(base_name)
