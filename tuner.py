@@ -19,7 +19,6 @@ import numpy as np
 import os
 import sys
 import json
-from table import detect_table as detect_table_org
 from table_detect import detect_table
 
 from ball import build_mask, filter_contours
@@ -77,6 +76,18 @@ state = {
     "win_contour": "Contour Filter Parameters",
 }
 
+table_params = dict(
+    border_expand  = 30,
+    min_scan_scale = 15,   # × 0.01 → 0.30
+    max_scan_scale = 150,  # × 0.01 → 1.80
+    n_samples      = 400,
+    inlier_thresh  = 2,
+    min_offset     = 8,
+    canny_low  = 30,
+    canny_high = 100,
+    method     = 0,
+)
+
 
 # ── Read all trackbar values ──────────────────────────────────────────────────
 def get_mask_params():
@@ -105,8 +116,9 @@ def get_contour_params():
 
 
 def build_displays(image, table_quad, carpet_quad, mp, cp):
-    ball_mask, hsv, pts, felt_h, felt_s, felt_v = build_mask(image, table_quad, mp)
-    accepted, rejected = filter_contours(ball_mask, table_quad, cp)
+    mask_quad = carpet_quad if carpet_quad is not None else table_quad
+    ball_mask, hsv, pts, felt_h, felt_s, felt_v = build_mask(image, mask_quad, mp)
+    accepted, rejected = filter_contours(ball_mask, mask_quad, cp)
 
     # Helper: draw both quads on any image
     def draw_quads(img):
@@ -205,20 +217,7 @@ def load_image(path):
         print(f"[WARN] Could not load: {path}")
         return
     state["image"]      = image
-
-    detect_table_params = dict(
-        border_expand  = 30,
-        min_scan_scale = 45,   # × 0.01 → 0.30
-        max_scan_scale = 126,  # × 0.01 → 1.80
-        n_samples      = 200,
-        inlier_thresh  = 2,
-        min_offset     = 8,
-        canny_low  = 30,
-        canny_high = 100,
-        method     = 0,
-    )
-    
-    table_quad, carpet_quad, _, _      = detect_table(image, detect_table_params)
+    table_quad, carpet_quad, _, _ = detect_table(image.copy(), params=table_params)
     state["table_quad"] = table_quad
     state['carpet_quad'] = carpet_quad
     status = "Table ✅" if table_quad is not None else "Table ❌ NOT FOUND"

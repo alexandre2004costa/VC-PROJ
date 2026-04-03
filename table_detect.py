@@ -327,6 +327,9 @@ def detect_table_edges(image, approx_carpet,
         
         # ── Key change: free RANSAC line through hit points, no parallelism ──
         # Inside detect_table_edges loop:
+        # Avoid leaking fitted lines between edges and keep this detector
+        # side-effect free for downstream ball segmentation.
+        line = None
         if len(transition_pts) >= 2:
             # We pass p1 and p2 (the current carpet corners) to define the parallel direction
             line, inliers = fit_line_with_fallback(
@@ -337,23 +340,6 @@ def detect_table_edges(image, approx_carpet,
                 #parallel_min_ratio=0.7 # Requires 70% of hits to align to carpet orientation
             )
             
-            if inliers is not None:
-                for pt in inliers:
-                    cv2.circle(image, (int(pt[0]), int(pt[1])), 3, (0, 255, 0), -1)
-        
-        # --- Visualization Block ---
-        if line is not None:
-            p_line, d_line = line
-            # Define two points very far apart along the direction vector
-            # This simulates an "infinite" line
-            scale = 2000 
-            pt1 = (p_line + d_line * scale).astype(int)
-            pt2 = (p_line - d_line * scale).astype(int)
-            
-            # Use a different color for each side (B, G, R, Yellow)
-            colors = [(255, 0, 0), (0, 255, 0), (0, 0, 255), (0, 255, 255)]
-            cv2.line(image, tuple(pt1), tuple(pt2), colors[i], 2)
-
         fitted_lines.append(line)
 
     if any(fl is None for fl in fitted_lines):
