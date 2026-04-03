@@ -9,10 +9,10 @@ from table import detect_table as detect_table_org
 
 FELT_H_MARGIN  = 8
 FELT_S_MARGIN  = 40
-FELT_V_MARGIN  = 50
+FELT_V_MARGIN  = 103
 DARK_S_MAX     = 60
 DARK_V_MAX     = 25
-ERODE_TABLE    = 15
+ERODE_TABLE    = 3
 MORPH_KERNEL   = 5
 AREA_MIN       = 150
 AREA_MAX       = 6000
@@ -73,7 +73,9 @@ def process_image(image_path, debug_dir,
         canny_high = 100,
         method     = 0,
     )
-    table_quad, _, mask, _ = detect_table(image, params)
+    table_quad, carpet_quad, mask, _ = detect_table(image.copy(), params)
+    if mask is None:
+        mask = np.zeros(image.shape[:2], dtype=np.uint8)
     #table_quad, _, mask = detect_table_org(image)
 
     base_name = os.path.basename(image_path)
@@ -85,11 +87,12 @@ def process_image(image_path, debug_dir,
     warped_path2 = os.path.join(debug_dir, f"{name[:name.rfind('.')]}_warped2{ext}")
 
     if table_quad is not None and len(table_quad) == 4:
+        ball_quad = carpet_quad if carpet_quad is not None and len(carpet_quad) == 4 else table_quad
         debug_image  = draw_table(image, table_quad)
         warped_table = warp_table(image, table_quad)
         clean_w_t, clean_mask = clean_warped_table_edges(warped_table, 50)
         balls = detect_balls(
-            image, table_quad, debug_dir, name, ext,
+            image, ball_quad, debug_dir, name, ext,
             # ↓ paste values from tuned_params.json here
             felt_h_margin  = felt_h_margin,
             felt_s_margin  = felt_s_margin,
@@ -108,6 +111,7 @@ def process_image(image_path, debug_dir,
         print(f"[{name}] Mesa não detetada com confiança.")
         debug_image  = image.copy()
         warped_table = np.zeros((500, 1000, 3), dtype=np.uint8)
+        clean_w_t    = warped_table.copy()
         balls        = []
 
     cv2.imwrite(debug_path, debug_image)

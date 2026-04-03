@@ -7,10 +7,10 @@ from task1 import process_image
 BALL_CATEGORIES = {"Solid", "Striped", "Black", "Cue"}
 FELT_H_MARGIN  = 8
 FELT_S_MARGIN  = 40
-FELT_V_MARGIN  = 50
+FELT_V_MARGIN  = 103
 DARK_S_MAX     = 60
 DARK_V_MAX     = 25
-ERODE_TABLE    = 15
+ERODE_TABLE    = 3
 MORPH_KERNEL   = 5
 AREA_MIN       = 150
 AREA_MAX       = 6000
@@ -111,6 +111,8 @@ def compute_iou(boxA, boxB):
 def evaluate_image(image_path, gt_boxes_info, debug_dir, iou_threshold=0.3):
 
     image = cv2.imread(image_path)
+    if image is None:
+        raise ValueError(f"Failed to load image: {image_path}")
     name  = os.path.splitext(os.path.basename(image_path))[0]
 
     # Filter out Dots — we don't care about them
@@ -235,7 +237,11 @@ def evaluate_dataset(images_dir, coco_json_path, debug_dir, iou_threshold=0.3):
         if not gt_boxes:
             continue
 
-        r = evaluate_image(image_path, gt_boxes, debug_dir, iou_threshold)
+        try:
+            r = evaluate_image(image_path, gt_boxes, debug_dir, iou_threshold)
+        except Exception as e:
+            print(f"  [ERROR] {fname}: {e}")
+            continue
 
         total_tp += r["tp"]
         total_fp += r["fp"]
