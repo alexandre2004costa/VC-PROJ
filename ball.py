@@ -197,6 +197,7 @@ def filter_contours(ball_mask, table_quad, cp):
       aspect_max      — maximum aspect ratio x100
     """
     contours, _ = cv2.findContours(ball_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    table_poly = table_quad.reshape(-1, 1, 2).astype(np.int32)
 
     circ_min = cp["circularity_min"] / 100.0
     ar_min   = cp["aspect_min"]      / 100.0
@@ -207,6 +208,16 @@ def filter_contours(ball_mask, table_quad, cp):
     for cnt in contours:
         area = cv2.contourArea(cnt)
         x, y, bw, bh = cv2.boundingRect(cnt)
+        bcx, bcy = x + bw // 2, y + bh // 2
+
+        # Rail and pocket artifacts tend to hug the table border. Use the
+        # perspective-estimated ball diameter to reject blobs that sit too
+        # close to the cushion to be a valid centered ball.
+        _, expected_diameter = get_expected_ball_area(bcx, bcy, table_quad)
+        edge_dist = cv2.pointPolygonTest(table_poly, (float(bcx), float(bcy)), True)
+        if edge_dist < expected_diameter * 0.30:
+            rejected.append((x, y, bw, bh, f"edge={edge_dist:.1f}"))
+            continue
 
         # Absolute area range
         if area < cp["min_abs_area"]:
@@ -231,7 +242,6 @@ def filter_contours(ball_mask, table_quad, cp):
             rejected.append((x, y, bw, bh, f"ar={ar:.2f}"))
             continue
 
-        bcx, bcy = x + bw // 2, y + bh // 2
         accepted.append((x, y, bw, bh, bcx, bcy))
 
     return accepted, rejected
