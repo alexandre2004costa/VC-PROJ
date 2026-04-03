@@ -1,0 +1,523 @@
+import argparse
+import json
+import os
+
+import cv2
+import numpy as np
+
+from task1 import (
+    AREA_MAX,
+    AREA_MIN,
+    ASPECT_MAX,
+    ASPECT_MIN,
+    CIRCULARITY_MIN,
+    DARK_S_MAX,
+    DARK_V_MAX,
+    ERODE_TABLE,
+    FELT_H_MARGIN,
+    FELT_S_MARGIN,
+    FELT_V_MARGIN,
+    MORPH_KERNEL,
+    process_image,
+)
+
+
+DEFAULT_DEBUG_DIR = "output/ball_number_debug"
+DEFAULT_OUTPUT_JSON = "output/ball_numbers.json"
+FAMILY_FEATURE_NAMES = [
+    "c22_low",
+    "c22_high",
+    "c22_bright",
+    "c30_low",
+    "c30_high",
+    "c30_bright",
+    "c42_low",
+    "c42_high",
+    "c42_bright",
+    "r30_48_low",
+    "r30_48_high",
+    "r30_48_bright",
+    "c30_meds",
+    "c30_medv",
+    "channel_range",
+]
+FAMILY_LDA_WEIGHTS = {
+    "Cue": np.array(
+        [
+            -3.9076756622,
+            16.6246217367,
+            -9.1959333806,
+            16.1590502069,
+            -5.6415672963,
+            -12.1328071304,
+            18.8023635755,
+            -53.0464091632,
+            -30.3371737021,
+            18.8153899862,
+            45.0507148076,
+            28.2057563285,
+            0.4253355856,
+            0.6484519637,
+            -0.4275366772,
+        ],
+        dtype=np.float32,
+    ),
+    "Black": np.array(
+        [
+            4.9780410565,
+            2.5873798025,
+            -14.0781540866,
+            8.0286445497,
+            -0.7622869675,
+            -9.5859602333,
+            -1.6954376511,
+            -20.1044312259,
+            -13.4707262907,
+            23.9743006655,
+            30.4362103410,
+            3.2559337696,
+            0.3447652102,
+            0.4603886212,
+            -0.3215148206,
+        ],
+        dtype=np.float32,
+    ),
+    "Solid": np.array(
+        [
+            -4.8308753856,
+            0.3523212126,
+            -31.2869513087,
+            11.3244009446,
+            6.6754355259,
+            -20.7996362237,
+            2.6164229441,
+            -14.6001134926,
+            -25.7686374859,
+            14.0976565187,
+            19.9168335569,
+            1.9301560858,
+            0.3052374476,
+            0.7627728304,
+            -0.3324032989,
+        ],
+        dtype=np.float32,
+    ),
+    "Striped": np.array(
+        [
+            -9.7028938834,
+            5.9281930916,
+            -22.7919317798,
+            12.5278593780,
+            -0.1795422709,
+            -18.0975975367,
+            11.2291530594,
+            -29.9607710540,
+            -29.1813647532,
+            15.4706360343,
+            30.2857466202,
+            13.0362602588,
+            0.3505435008,
+            0.7446814241,
+            -0.3837819996,
+        ],
+        dtype=np.float32,
+    ),
+}
+FAMILY_LDA_BIASES = {
+    "Cue": -82.0470848964,
+    "Black": -44.2729515889,
+    "Solid": -56.4123450554,
+    "Striped": -61.1961761433,
+}
+BALL_TYPE_BY_NUMBER = {
+    0: "Cue",
+    8: "Black",
+}
+SOLID_NUMBER_BY_COLOR = {
+    "yellow": 1,
+    "blue": 2,
+    "red": 3,
+    "purple": 4,
+    "orange": 5,
+    "green": 6,
+    "maroon": 7,
+}
+CANONICAL_HUES = {
+    "orange": 12.0,
+    "yellow": 28.0,
+    "green": 70.0,
+    "blue": 104.0,
+    "purple": 138.0,
+}
+
+
+def ensure_dir(path):
+    os.makedirs(path, exist_ok=True)
+
+
+def collect_images(inputs):
+    exts = (".jpg", ".jpeg", ".png", ".bmp", ".webp")
+    if not inputs:
+        inputs = ["new"]
+
+    image_paths = []
+    for item in inputs:
+        if os.path.isdir(item):
+            image_paths.extend(
+                os.path.join(item, name)
+                for name in sorted(os.listdir(item))
+                if name.lower().endswith(exts)
+            )
+        elif os.path.isfile(item):
+            image_paths.append(item)
+
+    return image_paths
+
+
+def extract_circle_mask(shape, radius_scale):
+    h, w = shape[:2]
+    yy, xx = np.ogrid[:h, :w]
+    cx = (w - 1) / 2.0
+    cy = (h - 1) / 2.0
+    radius = max(1.0, min(h, w) * radius_scale)
+    return ((xx - cx) ** 2 + (yy - cy) ** 2) <= radius ** 2
+
+
+def extract_ring_mask(shape, inner_scale, outer_scale):
+    return extract_circle_mask(shape, outer_scale) & (~extract_circle_mask(shape, inner_scale))
+
+
+def hue_distance(a, b):
+    diff = abs(float(a) - float(b))
+    return min(diff, 180.0 - diff)
+
+
+def summarize_masked_region(hsv, mask):
+    pixels_hsv = hsv[mask].astype(np.float32)
+    if len(pixels_hsv) == 0:
+        return None
+
+    hue = pixels_hsv[:, 0]
+    sat = pixels_hsv[:, 1]
+    val = pixels_hsv[:, 2]
+    colored = (sat > 85) & (val > 45)
+    colored_hues = hue[colored]
+
+    return {
+        "low": float(((sat < 80) & (val > 80)).mean()),
+        "high": float((sat > 140).mean()),
+        "bright": float((val > 165).mean()),
+        "dark": float((val < 70).mean()),
+        "meds": float(np.median(sat)),
+        "medv": float(np.median(val)),
+        "stds": float(np.std(sat)),
+        "stdv": float(np.std(val)),
+        "median_h": float(np.median(colored_hues)) if len(colored_hues) else None,
+        "colored_count": int(colored.sum()),
+    }
+
+
+def pick_representative_hue(region_data):
+    best_fallback = None
+    for prefix in ("r30_48", "r22_42", "c42", "c30", "c22"):
+        region = region_data.get(prefix)
+        if not region or region["median_h"] is None:
+            continue
+        if region["colored_count"] >= 8:
+            return region["median_h"]
+        if best_fallback is None or region["colored_count"] > best_fallback[0]:
+            best_fallback = (region["colored_count"], region["median_h"])
+    return None if best_fallback is None else best_fallback[1]
+
+
+def summarize_ball_roi(roi):
+    if roi.size == 0:
+        return None
+
+    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+    region_data = {}
+    masks = {
+        "c22": extract_circle_mask(roi.shape, 0.22),
+        "c30": extract_circle_mask(roi.shape, 0.30),
+        "c42": extract_circle_mask(roi.shape, 0.42),
+        "r22_42": extract_ring_mask(roi.shape, 0.22, 0.42),
+        "r30_48": extract_ring_mask(roi.shape, 0.30, 0.48),
+    }
+
+    for prefix, mask in masks.items():
+        region = summarize_masked_region(hsv, mask)
+        if region is not None:
+            region_data[prefix] = region
+
+    core_region = region_data.get("c30")
+    if core_region is None:
+        return None
+
+    core_pixels_bgr = roi[masks["c30"]].astype(np.float32)
+    median_bgr = np.median(core_pixels_bgr, axis=0)
+    median_h = pick_representative_hue(region_data)
+    summary = {
+        "low_sat_ratio": core_region["low"],
+        "high_sat_ratio": core_region["high"],
+        "bright_ratio": core_region["bright"],
+        "dark_ratio": core_region["dark"],
+        "median_s": core_region["meds"],
+        "median_v": core_region["medv"],
+        "median_h": median_h,
+        "channel_range": float(median_bgr.max() - median_bgr.min()),
+        "median_bgr": median_bgr,
+    }
+
+    for prefix, region in region_data.items():
+        for suffix in ("low", "high", "bright", "dark", "meds", "medv", "stds", "stdv"):
+            summary[f"{prefix}_{suffix}"] = region[suffix]
+        summary[f"{prefix}_colored_count"] = region["colored_count"]
+        summary[f"{prefix}_median_h"] = region["median_h"]
+
+    return summary
+
+
+def classify_ball_family(features):
+    if features is None:
+        return "Unknown", 0.0
+
+    if (
+        features["low_sat_ratio"] >= 0.88
+        and features["high_sat_ratio"] <= 0.05
+        and features["bright_ratio"] >= 0.65
+    ):
+        confidence = min(1.0, 0.45 * features["low_sat_ratio"] + 0.55 * features["bright_ratio"])
+        return "Cue", float(confidence)
+
+    if (
+        features["dark_ratio"] >= 0.70
+        and features["median_v"] <= 70
+        and features["channel_range"] <= 65
+    ):
+        confidence = min(
+            1.0,
+            0.45 * features["dark_ratio"] + 0.30 * (1.0 - features["channel_range"] / 65.0) + 0.25,
+        )
+        return "Black", float(confidence)
+
+    feature_vector = np.array(
+        [float(features.get(name, 0.0)) for name in FAMILY_FEATURE_NAMES],
+        dtype=np.float32,
+    )
+    scores = {
+        family: float(np.dot(weights, feature_vector) + FAMILY_LDA_BIASES[family])
+        for family, weights in FAMILY_LDA_WEIGHTS.items()
+    }
+    ranked = sorted(scores.items(), key=lambda item: item[1], reverse=True)
+    family = ranked[0][0]
+    score_values = np.array([item[1] for item in ranked], dtype=np.float32)
+    score_values -= score_values.max()
+    probabilities = np.exp(score_values / 6.0)
+    probabilities /= probabilities.sum()
+    confidence = float(probabilities[0])
+    return family, confidence
+
+
+def classify_ball_color(features):
+    if features is None or features["median_h"] is None:
+        return None, 0.0
+
+    hue = features["median_h"]
+    value = features["median_v"]
+
+    red_dist = min(hue_distance(hue, 0.0), hue_distance(hue, 179.0))
+    maroon_dist = hue_distance(hue, 175.0)
+    if min(red_dist, maroon_dist) <= 18.0:
+        color = "maroon" if value < 110 else "red"
+        dist = maroon_dist if color == "maroon" else red_dist
+        return color, float(max(0.0, 1.0 - dist / 18.0))
+
+    best_color = None
+    best_dist = float("inf")
+    for color, canonical_hue in CANONICAL_HUES.items():
+        dist = hue_distance(hue, canonical_hue)
+        if dist < best_dist:
+            best_color = color
+            best_dist = dist
+
+    confidence = max(0.0, 1.0 - best_dist / 45.0)
+    return best_color, float(confidence)
+
+
+def family_and_color_to_number(family, color_name):
+    if family == "Cue":
+        return 0
+    if family == "Black":
+        return 8
+    if family not in ("Solid", "Striped") or color_name not in SOLID_NUMBER_BY_COLOR:
+        return None
+
+    base_number = SOLID_NUMBER_BY_COLOR[color_name]
+    return base_number if family == "Solid" else base_number + 8
+
+
+def classify_ball_number(roi):
+    features = summarize_ball_roi(roi)
+    family, family_conf = classify_ball_family(features)
+
+    if family in ("Cue", "Black"):
+        number = family_and_color_to_number(family, None)
+        color_name = family.lower()
+        color_conf = family_conf
+    else:
+        color_name, color_conf = classify_ball_color(features)
+        number = family_and_color_to_number(family, color_name)
+
+    confidence = float(max(0.0, min(1.0, 0.6 * family_conf + 0.4 * color_conf)))
+    return {
+        "family": family,
+        "color": color_name,
+        "number": number,
+        "confidence": round(confidence, 3),
+        "features": features,
+    }
+
+
+def crop_ball_roi(image, ball, padding=2):
+    h, w = image.shape[:2]
+    x1 = max(0, int(ball["x"]) - padding)
+    y1 = max(0, int(ball["y"]) - padding)
+    x2 = min(w, int(ball["x"] + ball["w"]) + padding)
+    y2 = min(h, int(ball["y"] + ball["h"]) + padding)
+    return image[y1:y2, x1:x2]
+
+
+def draw_predictions(image, predictions):
+    debug = image.copy()
+    for pred in predictions:
+        x = int(pred["x"])
+        y = int(pred["y"])
+        w = int(pred["w"])
+        h = int(pred["h"])
+        number = pred["number"]
+        label = "?"
+        if number is not None:
+            label = str(number)
+        if pred["family"] == "Cue":
+            color = (255, 255, 255)
+        elif pred["family"] == "Black":
+            color = (30, 30, 30)
+        elif pred["family"] == "Striped":
+            color = (0, 255, 255)
+        else:
+            color = (0, 255, 0)
+
+        cv2.rectangle(debug, (x, y), (x + w, y + h), color, 2)
+        cv2.putText(
+            debug,
+            f"{label}:{pred['family']}",
+            (x, max(15, y - 6)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.45,
+            color,
+            2,
+        )
+    return debug
+
+
+def detect_ball_numbers(image_path, debug_dir=DEFAULT_DEBUG_DIR):
+    ensure_dir(debug_dir)
+
+    image = cv2.imread(image_path)
+    if image is None:
+        raise ValueError(f"Failed to load image: {image_path}")
+
+    base = os.path.basename(image_path)
+    name, ext = os.path.splitext(base)
+    if ext == "":
+        ext = ".png"
+
+    detection = process_image(
+        image_path,
+        debug_dir,
+        felt_h_margin=FELT_H_MARGIN,
+        felt_s_margin=FELT_S_MARGIN,
+        felt_v_margin=FELT_V_MARGIN,
+        dark_s_max=DARK_S_MAX,
+        dark_v_max=DARK_V_MAX,
+        erode_table=ERODE_TABLE,
+        morph_kernel=MORPH_KERNEL,
+        area_min=AREA_MIN,
+        area_max=AREA_MAX,
+        circularity_min=CIRCULARITY_MIN,
+        aspect_min=ASPECT_MIN,
+        aspect_max=ASPECT_MAX,
+    )
+
+    predictions = []
+    for idx, ball in enumerate(detection["balls"], start=1):
+        roi = crop_ball_roi(image, ball)
+        cls = classify_ball_number(roi)
+        predictions.append(
+            {
+                "id": idx,
+                "x": int(ball["x"]),
+                "y": int(ball["y"]),
+                "w": int(ball["w"]),
+                "h": int(ball["h"]),
+                "cx": int(ball["cx"]),
+                "cy": int(ball["cy"]),
+                "family": cls["family"],
+                "color": cls["color"],
+                "number": cls["number"],
+                "confidence": cls["confidence"],
+            }
+        )
+
+    debug_image = draw_predictions(image, predictions)
+    debug_path = os.path.join(debug_dir, f"{name}_numbers_debug{ext}")
+    cv2.imwrite(debug_path, debug_image)
+
+    return {
+        "image_path": image_path,
+        "num_balls": len(predictions),
+        "balls": predictions,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Detect individual pool-ball identities from the existing ball detector."
+    )
+    parser.add_argument(
+        "inputs",
+        nargs="*",
+        help="Image files or folders. Defaults to the ./new folder.",
+    )
+    parser.add_argument(
+        "--debug-dir",
+        default=DEFAULT_DEBUG_DIR,
+        help="Where to save debug visualizations.",
+    )
+    parser.add_argument(
+        "--output-json",
+        default=DEFAULT_OUTPUT_JSON,
+        help="Where to save the aggregated predictions JSON.",
+    )
+    args = parser.parse_args()
+
+    ensure_dir(os.path.dirname(args.output_json) or ".")
+    ensure_dir(args.debug_dir)
+
+    image_paths = collect_images(args.inputs)
+    if not image_paths:
+        raise SystemExit("No images found.")
+
+    results = []
+    for path in image_paths:
+        print(f"Processing {path}")
+        results.append(detect_ball_numbers(path, args.debug_dir))
+
+    with open(args.output_json, "w", encoding="utf-8") as f:
+        json.dump(results, f, indent=2)
+
+    print(f"Saved predictions to {args.output_json}")
+
+
+if __name__ == "__main__":
+    main()
