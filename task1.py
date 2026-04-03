@@ -7,6 +7,7 @@ from ball import *
 from table_detect import detect_table
 from table import detect_table as detect_table_org
 
+BALL_CATEGORIES = {"Solid", "Striped", "Black", "Cue"}
 FELT_H_MARGIN  = 8
 FELT_S_MARGIN  = 40
 FELT_V_MARGIN  = 103
@@ -66,7 +67,7 @@ def process_image(image_path, debug_dir,
         border_expand  = 30,
         min_scan_scale = 15,   # × 0.01 → 0.30
         max_scan_scale = 150,  # × 0.01 → 1.80
-        n_samples      = 400,
+        n_samples      = 20,
         inlier_thresh  = 2,
         min_offset     = 8,
         canny_low  = 30,
