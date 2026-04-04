@@ -183,6 +183,196 @@ def build_mask(image, table_quad, mp):
 
 
 # ── Stage 2: filter contours ──────────────────────────────────────────────────
+def estimate_merge_count(area_ratio, size_ratio):
+    if area_ratio >= 3.30 or size_ratio >= 2.90:
+        return 4
+    if area_ratio >= 2.45 or size_ratio >= 2.20:
+        return 3
+    return 2
+
+
+def extract_split_seeds(roi_mask, expected_diameter, target_count, allow_geometric_fallback=False):
+    max_seed_count = max(2, min(int(target_count), 4))
+    binary_mask = (roi_mask > 0).astype(np.uint8)
+
+    for scale in (0.18, 0.24, 0.30):
+        kernel_size = max(3, int(round(expected_diameter * scale)))
+        kernel_size |= 1
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kernel_size, kernel_size))
+        eroded = cv2.erode(binary_mask, kernel)
+        num_labels, _, stats, centroids = cv2.connectedComponentsWithStats(eroded, connectivity=8)
+        if 2 <= num_labels - 1 <= max_seed_count:
+            components = []
+            for label in range(1, num_labels):
+                area = int(stats[label, cv2.CC_STAT_AREA])
+                if area < 5:
+                    continue
+                cx, cy = centroids[label]
+                components.append((area, (float(cx), float(cy))))
+            if len(components) >= 2:
+                components.sort(key=lambda item: item[0], reverse=True)
+                return [seed for _, seed in components[:max_seed_count]]
+
+    dist = cv2.distanceTransform(binary_mask, cv2.DIST_L2, 5)
+    max_dist = float(dist.max())
+    if max_dist <= 0.0:
+        return []
+
+    peak_kernel_size = max(3, int(round(expected_diameter * 0.55)))
+    peak_kernel_size |= 1
+    peak_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (peak_kernel_size, peak_kernel_size))
+    dilated = cv2.dilate(dist, peak_kernel)
+    min_peak = max(max_dist * 0.45, expected_diameter * 0.12)
+    peak_mask = np.logical_and(dist >= dilated - 1e-6, dist >= min_peak).astype(np.uint8)
+
+    peak_count, peak_labels, peak_stats, _ = cv2.connectedComponentsWithStats(peak_mask, connectivity=8)
+    peaks = []
+    for label in range(1, peak_count):
+        if int(peak_stats[label, cv2.CC_STAT_AREA]) <= 0:
+            continue
+        ys, xs = np.where(peak_labels == label)
+        if xs.size == 0:
+            continue
+        values = dist[ys, xs]
+        best_idx = int(np.argmax(values))
+        peaks.append((float(values[best_idx]), (float(xs[best_idx]), float(ys[best_idx]))))
+
+    if len(peaks) >= 2:
+        peaks.sort(key=lambda item: item[0], reverse=True)
+        return [seed for _, seed in peaks[:max_seed_count]]
+
+    if not allow_geometric_fallback:
+        return []
+
+    ys, xs = np.where(binary_mask > 0)
+    if xs.size < max_seed_count * 12:
+        return []
+
+    pixels = np.column_stack((xs, ys)).astype(np.float32)
+    mean = pixels.mean(axis=0)
+    centered = pixels - mean
+    cov = centered.T @ centered / max(len(pixels), 1)
+    eigenvalues, eigenvectors = np.linalg.eigh(cov)
+    primary_axis = eigenvectors[:, int(np.argmax(eigenvalues))]
+    projections = centered @ primary_axis
+
+    spread_primary = float(np.std(projections))
+    spread_secondary = float(np.std(centered @ eigenvectors[:, 1 - int(np.argmax(eigenvalues))]))
+    if spread_primary < expected_diameter * 0.22:
+        return []
+    if spread_primary < spread_secondary * 1.08 and max_seed_count <= 2:
+        return []
+
+    seeds = []
+    for q in np.linspace(0.18, 0.82, max_seed_count):
+        target_projection = float(np.quantile(projections, q))
+        best_idx = int(np.argmin(np.abs(projections - target_projection)))
+        candidate = (float(pixels[best_idx, 0]), float(pixels[best_idx, 1]))
+        if any(np.hypot(candidate[0] - sx, candidate[1] - sy) < expected_diameter * 0.22
+               for sx, sy in seeds):
+            continue
+        seeds.append(candidate)
+
+    if len(seeds) >= 2:
+        return seeds
+
+    return []
+
+
+def split_contour_by_seeds(cnt, bbox, seeds, expected_area):
+    x, y, bw, bh = bbox
+    local_cnt = cnt.copy()
+    local_cnt[:, 0, 0] -= x
+    local_cnt[:, 0, 1] -= y
+
+    roi_mask = np.zeros((bh, bw), dtype=np.uint8)
+    cv2.drawContours(roi_mask, [local_cnt], -1, 255, thickness=-1)
+
+    ys, xs = np.where(roi_mask > 0)
+    if xs.size == 0:
+        return [cnt]
+
+    pixels = np.column_stack((xs, ys)).astype(np.float32)
+    seed_array = np.array(seeds, dtype=np.float32)
+    distances = np.sum((pixels[:, None, :] - seed_array[None, :, :]) ** 2, axis=2)
+    labels = np.argmin(distances, axis=1)
+
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    min_piece_area = max(20.0, expected_area * 0.35)
+    split_contours = []
+
+    for label in range(len(seeds)):
+        member_mask = np.zeros((bh, bw), dtype=np.uint8)
+        member_pixels = pixels[labels == label].astype(np.int32)
+        if member_pixels.size == 0:
+            continue
+
+        member_mask[member_pixels[:, 1], member_pixels[:, 0]] = 255
+        member_mask = cv2.morphologyEx(member_mask, cv2.MORPH_OPEN, kernel)
+        member_mask = cv2.morphologyEx(member_mask, cv2.MORPH_CLOSE, kernel)
+
+        member_contours, _ = cv2.findContours(member_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if not member_contours:
+            continue
+
+        best = max(member_contours, key=cv2.contourArea)
+        if cv2.contourArea(best) < min_piece_area:
+            continue
+
+        best = best + np.array([[[x, y]]], dtype=best.dtype)
+        split_contours.append(best)
+
+    return split_contours if len(split_contours) >= 2 else [cnt]
+
+
+def split_merged_contour(cnt, table_quad):
+    x, y, bw, bh = cv2.boundingRect(cnt)
+    bcx, bcy = x + bw // 2, y + bh // 2
+    table_poly = table_quad.reshape(-1, 1, 2).astype(np.int32)
+
+    expected_area, expected_diameter = get_expected_ball_area(bcx, bcy, table_quad)
+    if expected_area <= 0 or expected_diameter <= 0:
+        return [cnt]
+
+    area = cv2.contourArea(cnt)
+    area_ratio = area / max(expected_area, 1.0)
+    size_ratio = max(bw, bh) / max(expected_diameter, 1.0)
+    edge_dist = cv2.pointPolygonTest(table_poly, (float(bcx), float(bcy)), True)
+    perimeter = cv2.arcLength(cnt, True)
+    circularity = (4 * np.pi * area) / (perimeter ** 2) if perimeter > 0 else 0.0
+
+    if area_ratio < 1.35 and size_ratio < 1.45:
+        return [cnt]
+    if area_ratio > 4.50 or size_ratio > 3.25:
+        return [cnt]
+    if min(bw, bh) < expected_diameter * 0.65:
+        return [cnt]
+
+    roi_mask = np.zeros((bh, bw), dtype=np.uint8)
+    local_cnt = cnt.copy()
+    local_cnt[:, 0, 0] -= x
+    local_cnt[:, 0, 1] -= y
+    cv2.drawContours(roi_mask, [local_cnt], -1, 255, thickness=-1)
+
+    seeds = extract_split_seeds(
+        roi_mask,
+        expected_diameter=expected_diameter,
+        target_count=estimate_merge_count(area_ratio, size_ratio),
+        allow_geometric_fallback=(
+            (
+                edge_dist < expected_diameter * 0.75
+                or area_ratio > 1.80
+                or size_ratio > 1.85
+            )
+            and (circularity > 0.56 or area_ratio > 1.75)
+        ),
+    )
+    if len(seeds) < 2:
+        return [cnt]
+
+    return split_contour_by_seeds(cnt, (x, y, bw, bh), seeds, expected_area)
+
+
 def filter_contours(ball_mask, table_quad, cp):
     """
     Returns:
@@ -196,7 +386,10 @@ def filter_contours(ball_mask, table_quad, cp):
       aspect_min      — minimum aspect ratio x100
       aspect_max      — maximum aspect ratio x100
     """
-    contours, _ = cv2.findContours(ball_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    raw_contours, _ = cv2.findContours(ball_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    contours = []
+    for cnt in raw_contours:
+        contours.extend(split_merged_contour(cnt, table_quad))
     table_poly = table_quad.reshape(-1, 1, 2).astype(np.int32)
 
     circ_min = cp["circularity_min"] / 100.0
