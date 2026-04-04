@@ -129,6 +129,68 @@ FAMILY_LDA_BIASES = {
     "Solid": -56.4123450554,
     "Striped": -61.1961761433,
 }
+SOLID_STRIPED_MEAN = np.array(
+    [
+        0.2497136504,
+        0.5266668835,
+        0.4092378158,
+        0.2515702343,
+        0.5063423612,
+        0.3894921355,
+        0.2619533644,
+        0.4557383767,
+        0.3535322610,
+        0.2595639981,
+        0.4158499723,
+        0.3224120362,
+        137.0696378830,
+        151.3133704735,
+        81.2395543175,
+    ],
+    dtype=np.float32,
+)
+SOLID_STRIPED_SCALE = np.array(
+    [
+        0.3062235632,
+        0.3776855404,
+        0.3396191259,
+        0.2745690972,
+        0.3352727050,
+        0.2961127079,
+        0.2239126324,
+        0.2584527440,
+        0.2358602547,
+        0.1678555732,
+        0.2289964610,
+        0.1811629558,
+        51.9732832334,
+        45.7393607832,
+        46.1554657093,
+    ],
+    dtype=np.float32,
+)
+SOLID_STRIPED_WEIGHTS = np.array(
+    [
+        -0.1841468753,
+        0.7117309287,
+        0.5291822727,
+        0.2191524951,
+        -0.4787241095,
+        0.3084287571,
+        0.0374828002,
+        -1.0965210246,
+        -0.1517397182,
+        0.3704778544,
+        0.8541019853,
+        0.3723261852,
+        0.3499338283,
+        -0.2811124579,
+        -0.3909196026,
+    ],
+    dtype=np.float32,
+)
+SOLID_STRIPED_OVERRIDE_CONFIDENCE = 0.50
+SOLID_STRIPED_OVERRIDE_SCORE = 0.20
 BALL_TYPE_BY_NUMBER = {
     0: "Cue",
     8: "Black",
@@ -315,7 +377,30 @@ def classify_ball_family(features):
     probabilities = np.exp(score_values / 6.0)
     probabilities /= probabilities.sum()
     confidence = float(probabilities[0])
+
+    solid_striped_family, solid_striped_confidence, solid_striped_score = classify_solid_striped(features)
+
+    if family in ("Solid", "Striped"):
+        if solid_striped_family == family:
+            return family, max(confidence, solid_striped_confidence)
+        return solid_striped_family, solid_striped_confidence
+
+    if confidence <= SOLID_STRIPED_OVERRIDE_CONFIDENCE and abs(solid_striped_score) >= SOLID_STRIPED_OVERRIDE_SCORE:
+        return solid_striped_family, solid_striped_confidence
+
     return family, confidence
+
+
+def classify_solid_striped(features):
+    feature_vector = np.array(
+        [float(features.get(name, 0.0)) for name in FAMILY_FEATURE_NAMES],
+        dtype=np.float32,
+    )
+    standardized = (feature_vector - SOLID_STRIPED_MEAN) / SOLID_STRIPED_SCALE
+    score = float(np.dot(standardized, SOLID_STRIPED_WEIGHTS))
+    family = "Striped" if score >= 0.0 else "Solid"
+    confidence = float(1.0 / (1.0 + np.exp(-abs(score))))
+    return family, confidence, score
 
 
 def classify_ball_color(features):
@@ -371,7 +456,9 @@ def classify_ball_number(roi):
     confidence = float(max(0.0, min(1.0, 0.6 * family_conf + 0.4 * color_conf)))
     return {
         "family": family,
+        "family_confidence": round(float(family_conf), 3),
         "color": color_name,
+        "color_confidence": round(float(color_conf), 3),
         "number": number,
         "confidence": round(confidence, 3),
         "features": features,
@@ -395,9 +482,9 @@ def draw_predictions(image, predictions):
         w = int(pred["w"])
         h = int(pred["h"])
         number = pred["number"]
-        label = "?"
-        if number is not None:
-            label = str(number)
+        label = pred["family"]
+        if number is not None and pred.get("color_confidence", pred["confidence"]) >= 0.35:
+            label = f"{pred['family']} #{number}"
         if pred["family"] == "Cue":
             color = (255, 255, 255)
         elif pred["family"] == "Black":
@@ -463,7 +550,9 @@ def detect_ball_numbers(image_path, debug_dir=DEFAULT_DEBUG_DIR):
                 "cx": int(ball["cx"]),
                 "cy": int(ball["cy"]),
                 "family": cls["family"],
+                "family_confidence": cls["family_confidence"],
                 "color": cls["color"],
+                "color_confidence": cls["color_confidence"],
                 "number": cls["number"],
                 "confidence": cls["confidence"],
             }
