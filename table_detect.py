@@ -478,6 +478,7 @@ def detect_table(image, params):
     # Standard open to remove noise outside the table
     kernel_open = np.ones((5, 5), np.uint8)
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel_open)
+    preflood_mask = mask.copy()
 
     # ── Step 2: flood-fill from image border to kill background blobs ─────────
     # Any white region touching the image border is background, not felt.
@@ -503,6 +504,13 @@ def detect_table(image, params):
 
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     table_contour = find_table_contour(contours, image.shape)
+    if table_contour is None:
+        fallback_mask = preflood_mask.copy()
+        fallback_contours, _ = cv2.findContours(fallback_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        fallback_contour = find_table_contour(fallback_contours, image.shape)
+        if fallback_contour is not None:
+            mask = fallback_mask
+            table_contour = fallback_contour
 
     if table_contour is not None:
         quad = contour_to_quad(table_contour)
