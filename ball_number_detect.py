@@ -189,6 +189,11 @@ SOLID_STRIPED_WEIGHTS = np.array(
     ],
     dtype=np.float32,
 )
+BLACK_GUARD_DARK_RATIO = 0.35
+BLACK_GUARD_MEDIAN_V = 75.0
+BLACK_GUARD_CHANNEL_RANGE = 35.0
+BLACK_GUARD_CORE_BRIGHT = 0.05
+BLACK_GUARD_MEDIAN_S = 120.0
 SOLID_STRIPED_OVERRIDE_CONFIDENCE = 0.50
 SOLID_STRIPED_OVERRIDE_SCORE = 0.20
 BALL_TYPE_BY_NUMBER = {
@@ -343,6 +348,8 @@ def classify_ball_family(features):
     if features is None:
         return "Unknown", 0.0
 
+    core_bright = float(features.get("c30_bright", features["bright_ratio"]))
+
     if (
         features["low_sat_ratio"] >= 0.88
         and features["high_sat_ratio"] <= 0.05
@@ -359,6 +366,22 @@ def classify_ball_family(features):
         confidence = min(
             1.0,
             0.45 * features["dark_ratio"] + 0.30 * (1.0 - features["channel_range"] / 65.0) + 0.25,
+        )
+        return "Black", float(confidence)
+
+    if (
+        features["dark_ratio"] >= BLACK_GUARD_DARK_RATIO
+        and features["median_v"] <= BLACK_GUARD_MEDIAN_V
+        and features["channel_range"] <= BLACK_GUARD_CHANNEL_RANGE
+        and core_bright <= BLACK_GUARD_CORE_BRIGHT
+        and features["median_s"] <= BLACK_GUARD_MEDIAN_S
+    ):
+        confidence = min(
+            1.0,
+            0.35 * features["dark_ratio"]
+            + 0.30 * (1.0 - features["median_v"] / BLACK_GUARD_MEDIAN_V)
+            + 0.20 * (1.0 - features["channel_range"] / BLACK_GUARD_CHANNEL_RANGE)
+            + 0.15,
         )
         return "Black", float(confidence)
 
