@@ -2,6 +2,24 @@ import cv2
 import numpy as np
 import os
 
+ELONGATED_SPLIT_ASPECT = 1.55
+ELONGATED_SPLIT_MIN_AREA = 900.0
+ELONGATED_SPLIT_MAX_CIRCULARITY = 0.60
+LOW_CIRC_SPLIT_SIZE_RATIO = 1.28
+LOW_CIRC_SPLIT_AREA_RATIO = 0.95
+LOW_CIRC_SPLIT_MAX_CIRCULARITY = 0.68
+POCKET_REJECT_RADIUS = 0.75
+POCKET_REJECT_EDGE_FACTOR = 0.80
+EDGE_FRAGMENT_REJECT_FACTOR = 0.40
+EDGE_FRAGMENT_MAX_CIRCULARITY = 0.62
+EDGE_FRAGMENT_MAX_AREA_RATIO = 0.70
+OVERSIZED_OPEN_SCALES = (0.45, 0.55, 0.65)
+OVERSIZED_COMPONENT_MIN_AREA_RATIO = 0.25
+OVERSIZED_COMPONENT_MIN_CIRCULARITY = 0.78
+OVERSIZED_COMPONENT_MIN_SIZE_RATIO = 0.45
+OVERSIZED_COMPONENT_MAX_SIZE_RATIO = 1.35
+OVERSIZED_COMPONENT_MIN_EDGE_FACTOR = 0.45
+
 def get_expected_ball_area(cx, cy, table_quad):
     """
     Given a point (cx, cy) inside the table, estimate the expected
@@ -281,6 +299,7 @@ def extract_split_seeds(roi_mask, expected_diameter, target_count, allow_geometr
 
 def split_contour_by_seeds(cnt, bbox, seeds, expected_area):
     x, y, bw, bh = bbox
+    contour_area = cv2.contourArea(cnt)
     local_cnt = cnt.copy()
     local_cnt[:, 0, 0] -= x
     local_cnt[:, 0, 1] -= y
@@ -298,7 +317,7 @@ def split_contour_by_seeds(cnt, bbox, seeds, expected_area):
     labels = np.argmin(distances, axis=1)
 
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
-    min_piece_area = max(20.0, expected_area * 0.35)
+    min_piece_area = max(20.0, min(expected_area * 0.35, contour_area / max(1, len(seeds)) * 0.50))
     split_contours = []
 
     for label in range(len(seeds)):
@@ -325,6 +344,61 @@ def split_contour_by_seeds(cnt, bbox, seeds, expected_area):
     return split_contours if len(split_contours) >= 2 else [cnt]
 
 
+def salvage_oversized_contour(cnt, table_quad, expected_area, expected_diameter):
+    x, y, bw, bh = cv2.boundingRect(cnt)
+    local_cnt = cnt.copy()
+    local_cnt[:, 0, 0] -= x
+    local_cnt[:, 0, 1] -= y
+    table_poly = table_quad.reshape(-1, 1, 2).astype(np.int32)
+
+    roi_mask = np.zeros((bh, bw), dtype=np.uint8)
+    cv2.drawContours(roi_mask, [local_cnt], -1, 255, thickness=-1)
+
+    min_component_area = max(40.0, expected_area * OVERSIZED_COMPONENT_MIN_AREA_RATIO)
+
+    for scale in OVERSIZED_OPEN_SCALES:
+        kernel_size = max(5, int(round(expected_diameter * scale)))
+        kernel_size |= 1
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kernel_size, kernel_size))
+        opened = cv2.morphologyEx(roi_mask, cv2.MORPH_OPEN, kernel)
+
+        local_components, _ = cv2.findContours(opened, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        salvaged = []
+        for component in local_components:
+            area = cv2.contourArea(component)
+            if area < min_component_area:
+                continue
+
+            perimeter = cv2.arcLength(component, True)
+            if perimeter <= 0:
+                continue
+
+            circularity = (4 * np.pi * area) / (perimeter ** 2)
+            if circularity < OVERSIZED_COMPONENT_MIN_CIRCULARITY:
+                continue
+
+            cx, cy, cw, ch = cv2.boundingRect(component)
+            min_size = min(cw, ch)
+            max_size = max(cw, ch)
+            if min_size < expected_diameter * OVERSIZED_COMPONENT_MIN_SIZE_RATIO:
+                continue
+            if max_size > expected_diameter * OVERSIZED_COMPONENT_MAX_SIZE_RATIO:
+                continue
+
+            gcx = x + cx + cw // 2
+            gcy = y + cy + ch // 2
+            edge_dist = cv2.pointPolygonTest(table_poly, (float(gcx), float(gcy)), True)
+            if edge_dist < expected_diameter * OVERSIZED_COMPONENT_MIN_EDGE_FACTOR:
+                continue
+
+            salvaged.append(component + np.array([[[x, y]]], dtype=component.dtype))
+
+        if salvaged:
+            return salvaged
+
+    return []
+
+
 def split_merged_contour(cnt, table_quad):
     x, y, bw, bh = cv2.boundingRect(cnt)
     bcx, bcy = x + bw // 2, y + bh // 2
@@ -340,12 +414,38 @@ def split_merged_contour(cnt, table_quad):
     edge_dist = cv2.pointPolygonTest(table_poly, (float(bcx), float(bcy)), True)
     perimeter = cv2.arcLength(cnt, True)
     circularity = (4 * np.pi * area) / (perimeter ** 2) if perimeter > 0 else 0.0
+    aspect_ratio = max(bw, bh) / max(1.0, min(bw, bh))
+    elongated_merge_candidate = (
+        aspect_ratio >= ELONGATED_SPLIT_ASPECT
+        and area >= ELONGATED_SPLIT_MIN_AREA
+        and circularity <= ELONGATED_SPLIT_MAX_CIRCULARITY
+    )
+    low_circularity_merge_candidate = (
+        size_ratio >= LOW_CIRC_SPLIT_SIZE_RATIO
+        and area_ratio >= LOW_CIRC_SPLIT_AREA_RATIO
+        and circularity <= LOW_CIRC_SPLIT_MAX_CIRCULARITY
+    )
 
-    if area_ratio < 1.35 and size_ratio < 1.45:
+    if (
+        area_ratio < 1.35
+        and size_ratio < 1.45
+        and not elongated_merge_candidate
+        and not low_circularity_merge_candidate
+    ):
         return [cnt]
     if area_ratio > 4.50 or size_ratio > 3.25:
+        salvaged = salvage_oversized_contour(cnt, table_quad, expected_area, expected_diameter)
+        if salvaged:
+            split_parts = []
+            for part in salvaged:
+                split_parts.extend(split_merged_contour(part, table_quad))
+            return split_parts
         return [cnt]
-    if min(bw, bh) < expected_diameter * 0.65:
+    if (
+        min(bw, bh) < expected_diameter * 0.65
+        and not elongated_merge_candidate
+        and not low_circularity_merge_candidate
+    ):
         return [cnt]
 
     roi_mask = np.zeros((bh, bw), dtype=np.uint8)
@@ -363,14 +463,43 @@ def split_merged_contour(cnt, table_quad):
                 edge_dist < expected_diameter * 0.75
                 or area_ratio > 1.80
                 or size_ratio > 1.85
+                or low_circularity_merge_candidate
             )
-            and (circularity > 0.56 or area_ratio > 1.75)
+            and (
+                circularity > 0.56
+                or area_ratio > 1.75
+                or low_circularity_merge_candidate
+            )
         ),
     )
     if len(seeds) < 2:
         return [cnt]
 
     return split_contour_by_seeds(cnt, (x, y, bw, bh), seeds, expected_area)
+
+
+def ordered_table_points(table_quad):
+    pts = table_quad.reshape(-1, 2).astype(np.float32)
+    center = pts.mean(axis=0)
+    angles = np.arctan2(pts[:, 1] - center[1], pts[:, 0] - center[0])
+    pts = pts[np.argsort(angles)]
+    start = int(np.argmin(pts[:, 0] + pts[:, 1]))
+    return np.roll(pts, -start, axis=0)
+
+
+def estimate_pocket_centers(table_quad):
+    pts = ordered_table_points(table_quad)
+    pockets = [tuple(point) for point in pts]
+    edge_lengths = [
+        float(np.linalg.norm(pts[(idx + 1) % 4] - pts[idx]))
+        for idx in range(4)
+    ]
+    long_edges = np.argsort(edge_lengths)[-2:]
+    for edge_idx in long_edges:
+        p1 = pts[edge_idx]
+        p2 = pts[(edge_idx + 1) % 4]
+        pockets.append(tuple((p1 + p2) * 0.5))
+    return pockets
 
 
 def filter_contours(ball_mask, table_quad, cp):
@@ -391,6 +520,7 @@ def filter_contours(ball_mask, table_quad, cp):
     for cnt in raw_contours:
         contours.extend(split_merged_contour(cnt, table_quad))
     table_poly = table_quad.reshape(-1, 1, 2).astype(np.int32)
+    pocket_centers = estimate_pocket_centers(table_quad)
 
     circ_min = cp["circularity_min"] / 100.0
     ar_min   = cp["aspect_min"]      / 100.0
@@ -408,6 +538,17 @@ def filter_contours(ball_mask, table_quad, cp):
         # close to the cushion to be a valid centered ball.
         _, expected_diameter = get_expected_ball_area(bcx, bcy, table_quad)
         edge_dist = cv2.pointPolygonTest(table_poly, (float(bcx), float(bcy)), True)
+        if pocket_centers:
+            min_pocket_dist = min(
+                float(np.hypot(bcx - px, bcy - py))
+                for px, py in pocket_centers
+            )
+            if (
+                min_pocket_dist < expected_diameter * POCKET_REJECT_RADIUS
+                and edge_dist < expected_diameter * POCKET_REJECT_EDGE_FACTOR
+            ):
+                rejected.append((x, y, bw, bh, f"pocket={min_pocket_dist:.1f}"))
+                continue
         if edge_dist < expected_diameter * 0.30:
             rejected.append((x, y, bw, bh, f"edge={edge_dist:.1f}"))
             continue
@@ -428,6 +569,16 @@ def filter_contours(ball_mask, table_quad, cp):
         circularity = (4 * np.pi * area) / (perimeter ** 2)
         if circularity < circ_min:
             rejected.append((x, y, bw, bh, f"circ={circularity:.2f}"))
+            continue
+
+        expected_area, _ = get_expected_ball_area(bcx, bcy, table_quad)
+        area_ratio = area / max(expected_area, 1.0)
+        if (
+            edge_dist < expected_diameter * EDGE_FRAGMENT_REJECT_FACTOR
+            and circularity < EDGE_FRAGMENT_MAX_CIRCULARITY
+            and area_ratio < EDGE_FRAGMENT_MAX_AREA_RATIO
+        ):
+            rejected.append((x, y, bw, bh, f"edgefrag={edge_dist:.1f}"))
             continue
 
         ar = bw / bh if bh > 0 else 0

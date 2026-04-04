@@ -1,5 +1,6 @@
 import argparse
 import json
+import math
 import os
 
 import cv2
@@ -194,8 +195,26 @@ BLACK_GUARD_MEDIAN_V = 75.0
 BLACK_GUARD_CHANNEL_RANGE = 35.0
 BLACK_GUARD_CORE_BRIGHT = 0.05
 BLACK_GUARD_MEDIAN_S = 120.0
+CUE_GUARD_MEDIAN_V = 195.0
+CUE_GUARD_MEDIAN_S = 95.0
+CUE_GUARD_HIGH_SAT = 0.04
+CUE_GUARD_CHANNEL_RANGE = 60.0
+CUE_GUARD_BRIGHT_RATIO = 0.70
+SOLID_STRIPED_DISAGREE_SCORE = 0.04
 SOLID_STRIPED_OVERRIDE_CONFIDENCE = 0.50
 SOLID_STRIPED_OVERRIDE_SCORE = 0.20
+UNIQUE_NUMBER_MIN_SCORE = 0.00
+UNIQUE_NUMBER_ASSIGN_BONUS = 0.02
+GEOMETRY_AREA_LOG_SIGMA = 0.55
+GEOMETRY_ASPECT_SIGMA = 0.35
+SPECIAL_FAMILY_SCORE_WEIGHT = 0.65
+SPECIAL_GEOMETRY_SCORE_WEIGHT = 0.35
+FAMILY_ASSIGN_FAMILY_WEIGHT = 0.14
+FAMILY_ASSIGN_GEOMETRY_WEIGHT = 0.24
+EXTRA_SPECIAL_ALT_SS_CONFIDENCE = 0.74
+EXTRA_SPECIAL_ALT_COLOR_CONFIDENCE = 0.78
+EXTRA_SPECIAL_ALT_MARGIN = 0.10
+EXTRA_SPECIAL_MIN_GEOMETRY = 0.55
 BALL_TYPE_BY_NUMBER = {
     0: "Cue",
     8: "Black",
@@ -257,6 +276,10 @@ def extract_ring_mask(shape, inner_scale, outer_scale):
 def hue_distance(a, b):
     diff = abs(float(a) - float(b))
     return min(diff, 180.0 - diff)
+
+
+def clamp01(value):
+    return float(max(0.0, min(1.0, value)))
 
 
 def summarize_masked_region(hsv, mask):
@@ -359,6 +382,23 @@ def classify_ball_family(features):
         return "Cue", float(confidence)
 
     if (
+        features["median_v"] >= CUE_GUARD_MEDIAN_V
+        and features["median_s"] <= CUE_GUARD_MEDIAN_S
+        and features["high_sat_ratio"] <= CUE_GUARD_HIGH_SAT
+        and features["channel_range"] >= CUE_GUARD_CHANNEL_RANGE
+        and features["bright_ratio"] >= CUE_GUARD_BRIGHT_RATIO
+    ):
+        confidence = min(
+            1.0,
+            0.30 * min(1.0, features["bright_ratio"])
+            + 0.25 * min(1.0, features["median_v"] / 255.0)
+            + 0.20 * max(0.0, 1.0 - features["median_s"] / CUE_GUARD_MEDIAN_S)
+            + 0.15 * min(1.0, features["channel_range"] / 90.0)
+            + 0.10,
+        )
+        return "Cue", float(confidence)
+
+    if (
         features["dark_ratio"] >= 0.70
         and features["median_v"] <= 70
         and features["channel_range"] <= 65
@@ -406,6 +446,8 @@ def classify_ball_family(features):
     if family in ("Solid", "Striped"):
         if solid_striped_family == family:
             return family, max(confidence, solid_striped_confidence)
+        if abs(solid_striped_score) < SOLID_STRIPED_DISAGREE_SCORE:
+            return family, confidence
         return solid_striped_family, solid_striped_confidence
 
     if confidence <= SOLID_STRIPED_OVERRIDE_CONFIDENCE and abs(solid_striped_score) >= SOLID_STRIPED_OVERRIDE_SCORE:
@@ -452,6 +494,26 @@ def classify_ball_color(features):
     return best_color, float(confidence)
 
 
+def score_ball_color_candidates(features):
+    scores = {color: 0.0 for color in SOLID_NUMBER_BY_COLOR}
+    if features is None or features["median_h"] is None:
+        return scores
+
+    hue = float(features["median_h"])
+    value = float(features["median_v"])
+
+    red_dist = min(hue_distance(hue, 0.0), hue_distance(hue, 179.0))
+    maroon_dist = hue_distance(hue, 175.0)
+    scores["red"] = clamp01(1.0 - red_dist / 18.0) * (0.70 + 0.30 * clamp01((value - 90.0) / 60.0))
+    scores["maroon"] = clamp01(1.0 - maroon_dist / 18.0) * (0.70 + 0.30 * clamp01((120.0 - value) / 60.0))
+
+    for color, canonical_hue in CANONICAL_HUES.items():
+        dist = hue_distance(hue, canonical_hue)
+        scores[color] = max(scores[color], clamp01(1.0 - dist / 45.0))
+
+    return {color: float(score) for color, score in scores.items()}
+
+
 def family_and_color_to_number(family, color_name):
     if family == "Cue":
         return 0
@@ -462,6 +524,174 @@ def family_and_color_to_number(family, color_name):
 
     base_number = SOLID_NUMBER_BY_COLOR[color_name]
     return base_number if family == "Solid" else base_number + 8
+
+
+def update_prediction_confidence(prediction):
+    family_conf = float(prediction.get("family_confidence", 0.0))
+    color_conf = float(prediction.get("color_confidence", 0.0))
+    prediction["confidence"] = round(float(max(0.0, min(1.0, 0.6 * family_conf + 0.4 * color_conf))), 3)
+
+
+def compute_geometry_score(prediction, median_area):
+    width = max(1.0, float(prediction.get("w", 1.0)))
+    height = max(1.0, float(prediction.get("h", 1.0)))
+    area = width * height
+    aspect = max(width, height) / max(1.0, min(width, height))
+    area_ratio = area / max(1.0, float(median_area))
+
+    area_score = math.exp(-((math.log(area_ratio) / GEOMETRY_AREA_LOG_SIGMA) ** 2))
+    aspect_score = math.exp(-(((aspect - 1.0) / GEOMETRY_ASPECT_SIGMA) ** 2))
+    return float(0.55 * aspect_score + 0.45 * area_score)
+
+
+def prepare_prediction_geometry(predictions):
+    if not predictions:
+        return
+
+    areas = [max(1.0, float(pred.get("w", 1.0)) * float(pred.get("h", 1.0))) for pred in predictions]
+    median_area = float(np.median(areas)) if areas else 1.0
+
+    for prediction in predictions:
+        prediction["_geometry_score"] = round(compute_geometry_score(prediction, median_area), 3)
+
+
+def assign_special_number(predictions, family, number):
+    indices = [i for i, pred in enumerate(predictions) if pred["family"] == family]
+    if not indices:
+        return []
+
+    def special_score(index):
+        prediction = predictions[index]
+        family_conf = float(prediction.get("family_confidence", 0.0))
+        geometry_conf = float(prediction.get("_geometry_score", 0.0))
+        return SPECIAL_FAMILY_SCORE_WEIGHT * family_conf + SPECIAL_GEOMETRY_SCORE_WEIGHT * geometry_conf
+
+    best_idx = max(indices, key=special_score)
+    extra_indices = []
+    for idx in indices:
+        predictions[idx]["color"] = family.lower()
+        predictions[idx]["color_confidence"] = predictions[idx]["family_confidence"]
+        predictions[idx]["number"] = number if idx == best_idx else None
+        update_prediction_confidence(predictions[idx])
+        if idx != best_idx:
+            extra_indices.append(idx)
+
+    return extra_indices
+
+
+def maybe_reclassify_extra_special(predictions, idx):
+    prediction = predictions[idx]
+    features = prediction.get("_features")
+    if features is None:
+        return False
+
+    solid_striped_family, solid_striped_confidence, _ = classify_solid_striped(features)
+    color_scores = score_ball_color_candidates(features)
+    best_color = max(color_scores, key=color_scores.get)
+    best_color_score = float(color_scores[best_color])
+    geometry_score = float(prediction.get("_geometry_score", 0.0))
+    family_confidence = float(prediction.get("family_confidence", 0.0))
+
+    if solid_striped_confidence < EXTRA_SPECIAL_ALT_SS_CONFIDENCE:
+        return False
+    if best_color_score < EXTRA_SPECIAL_ALT_COLOR_CONFIDENCE:
+        return False
+    if geometry_score < EXTRA_SPECIAL_MIN_GEOMETRY:
+        return False
+    if solid_striped_confidence - family_confidence < EXTRA_SPECIAL_ALT_MARGIN:
+        return False
+
+    prediction["family"] = solid_striped_family
+    prediction["family_confidence"] = round(float(solid_striped_confidence), 3)
+    prediction["color"] = best_color
+    prediction["color_confidence"] = round(best_color_score, 3)
+    prediction["number"] = family_and_color_to_number(solid_striped_family, best_color)
+    update_prediction_confidence(prediction)
+    return True
+
+
+def assign_family_numbers(predictions, family):
+    indices = [i for i, pred in enumerate(predictions) if pred["family"] == family]
+    if not indices:
+        return
+
+    colors = list(SOLID_NUMBER_BY_COLOR.keys())
+    color_scores = [score_ball_color_candidates(predictions[idx].get("_features")) for idx in indices]
+    mask_count = 1 << len(colors)
+    neg_inf = -1e9
+    dp = [[neg_inf] * mask_count for _ in range(len(indices) + 1)]
+    parent = [[None] * mask_count for _ in range(len(indices) + 1)]
+    dp[0][0] = 0.0
+
+    for row_idx in range(len(indices)):
+        for mask in range(mask_count):
+            current = dp[row_idx][mask]
+            if current <= neg_inf / 2:
+                continue
+
+            if current > dp[row_idx + 1][mask]:
+                dp[row_idx + 1][mask] = current
+                parent[row_idx + 1][mask] = (mask, None)
+
+            for color_idx, color_name in enumerate(colors):
+                if mask & (1 << color_idx):
+                    continue
+                score = float(color_scores[row_idx].get(color_name, 0.0))
+                if score < UNIQUE_NUMBER_MIN_SCORE:
+                    continue
+
+                next_mask = mask | (1 << color_idx)
+                family_conf = float(predictions[indices[row_idx]].get("family_confidence", 0.0))
+                geometry_conf = float(predictions[indices[row_idx]].get("_geometry_score", 0.0))
+                candidate = (
+                    current
+                    + score
+                    + UNIQUE_NUMBER_ASSIGN_BONUS
+                    + FAMILY_ASSIGN_FAMILY_WEIGHT * family_conf
+                    + FAMILY_ASSIGN_GEOMETRY_WEIGHT * geometry_conf
+                )
+                if candidate > dp[row_idx + 1][next_mask]:
+                    dp[row_idx + 1][next_mask] = candidate
+                    parent[row_idx + 1][next_mask] = (mask, color_idx)
+
+    best_mask = max(range(mask_count), key=lambda mask: dp[len(indices)][mask])
+    assigned = {}
+    mask = best_mask
+    for row_idx in range(len(indices), 0, -1):
+        prev = parent[row_idx][mask]
+        if prev is None:
+            continue
+        prev_mask, color_idx = prev
+        if color_idx is not None:
+            assigned[row_idx - 1] = colors[color_idx]
+        mask = prev_mask
+
+    for row_idx, pred_idx in enumerate(indices):
+        color_name = assigned.get(row_idx)
+        if color_name is None:
+            predictions[pred_idx]["number"] = None
+            update_prediction_confidence(predictions[pred_idx])
+            continue
+
+        color_conf = float(color_scores[row_idx].get(color_name, 0.0))
+        predictions[pred_idx]["color"] = color_name
+        predictions[pred_idx]["color_confidence"] = round(color_conf, 3)
+        predictions[pred_idx]["number"] = family_and_color_to_number(family, color_name)
+        update_prediction_confidence(predictions[pred_idx])
+
+
+def apply_number_consistency(predictions):
+    prepare_prediction_geometry(predictions)
+
+    extra_indices = []
+    extra_indices.extend(assign_special_number(predictions, "Cue", 0))
+    extra_indices.extend(assign_special_number(predictions, "Black", 8))
+
+    for idx in extra_indices:
+        maybe_reclassify_extra_special(predictions, idx)
+
+    assign_family_numbers(predictions, "Solid")
+    assign_family_numbers(predictions, "Striped")
 
 
 def classify_ball_number(roi):
@@ -578,8 +808,15 @@ def detect_ball_numbers(image_path, debug_dir=DEFAULT_DEBUG_DIR):
                 "color_confidence": cls["color_confidence"],
                 "number": cls["number"],
                 "confidence": cls["confidence"],
+                "_features": cls["features"],
             }
         )
+
+    apply_number_consistency(predictions)
+
+    for pred in predictions:
+        pred.pop("_features", None)
+        pred.pop("_geometry_score", None)
 
     debug_image = draw_predictions(image, predictions)
     debug_path = os.path.join(debug_dir, f"{name}_numbers_debug{ext}")
