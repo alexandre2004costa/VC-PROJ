@@ -19,6 +19,18 @@ OVERSIZED_COMPONENT_MIN_CIRCULARITY = 0.78
 OVERSIZED_COMPONENT_MIN_SIZE_RATIO = 0.45
 OVERSIZED_COMPONENT_MAX_SIZE_RATIO = 1.35
 OVERSIZED_COMPONENT_MIN_EDGE_FACTOR = 0.45
+OVERSIZED_NEAR_EDGE_MAX_CIRCULARITY = 0.80
+OVERSIZED_NEAR_EDGE_MAX_EDGE_FACTOR = 0.55
+OVERSIZED_NEAR_EDGE_MIN_AREA_RATIO = 0.95
+OVERSIZED_OVERFILLED_EDGE_FACTOR = 0.50
+OVERSIZED_OVERFILLED_MIN_AREA_RATIO = 1.00
+POCKET_SHADOW_EDGE_FACTOR = 0.55
+POCKET_SHADOW_MIN_BBOX_AREA_RATIO = 1.15
+POCKET_SHADOW_MAX_V_MEAN = 90.0
+POCKET_FRAGMENT_EDGE_FACTOR = 0.38
+POCKET_FRAGMENT_MAX_AREA_RATIO = 0.45
+POCKET_FRAGMENT_MAX_BBOX_AREA_RATIO = 0.60
+POCKET_FRAGMENT_MAX_CIRCULARITY = 0.76
 
 def get_expected_ball_area(cx, cy, table_quad):
     """
@@ -133,7 +145,7 @@ def detect_balls(image, table_quad, debug_dir, name, ext,
     }
 
     ball_mask, hsv, pts, felt_h, felt_s, felt_v = build_mask(image, table_quad, mp)
-    accepted, rejected = filter_contours(ball_mask, table_quad, cp)
+    accepted, rejected = filter_contours(ball_mask, table_quad, cp, hsv_image=hsv)
 
     balls = []
     for (x, y, bw, bh, cx, cy) in accepted:
@@ -391,6 +403,22 @@ def salvage_oversized_contour(cnt, table_quad, expected_area, expected_diameter)
             if edge_dist < expected_diameter * OVERSIZED_COMPONENT_MIN_EDGE_FACTOR:
                 continue
 
+            component_expected_area, component_expected_diameter = get_expected_ball_area(
+                gcx, gcy, table_quad
+            )
+            component_area_ratio = area / max(component_expected_area, 1.0)
+            if (
+                circularity <= OVERSIZED_NEAR_EDGE_MAX_CIRCULARITY
+                and edge_dist < component_expected_diameter * OVERSIZED_NEAR_EDGE_MAX_EDGE_FACTOR
+                and component_area_ratio >= OVERSIZED_NEAR_EDGE_MIN_AREA_RATIO
+            ):
+                continue
+            if (
+                edge_dist < component_expected_diameter * OVERSIZED_OVERFILLED_EDGE_FACTOR
+                and component_area_ratio > OVERSIZED_OVERFILLED_MIN_AREA_RATIO
+            ):
+                continue
+
             salvaged.append(component + np.array([[[x, y]]], dtype=component.dtype))
 
         if salvaged:
@@ -502,7 +530,7 @@ def estimate_pocket_centers(table_quad):
     return pockets
 
 
-def filter_contours(ball_mask, table_quad, cp):
+def filter_contours(ball_mask, table_quad, cp, hsv_image=None):
     """
     Returns:
       accepted  — list of (x,y,w,h,cx,cy)
@@ -579,6 +607,27 @@ def filter_contours(ball_mask, table_quad, cp):
             and area_ratio < EDGE_FRAGMENT_MAX_AREA_RATIO
         ):
             rejected.append((x, y, bw, bh, f"edgefrag={edge_dist:.1f}"))
+            continue
+
+        bbox_area_ratio = (bw * bh) / max(expected_area, 1.0)
+        if (
+            hsv_image is not None
+            and edge_dist < expected_diameter * POCKET_SHADOW_EDGE_FACTOR
+            and bbox_area_ratio > POCKET_SHADOW_MIN_BBOX_AREA_RATIO
+        ):
+            patch_hsv = hsv_image[y:y+bh, x:x+bw]
+            if patch_hsv.size > 0:
+                patch_v_mean = float(np.mean(patch_hsv[:, :, 2]))
+                if patch_v_mean < POCKET_SHADOW_MAX_V_MEAN:
+                    rejected.append((x, y, bw, bh, f"pocketshadow={patch_v_mean:.1f}"))
+                    continue
+        if (
+            edge_dist < expected_diameter * POCKET_FRAGMENT_EDGE_FACTOR
+            and area_ratio < POCKET_FRAGMENT_MAX_AREA_RATIO
+            and bbox_area_ratio < POCKET_FRAGMENT_MAX_BBOX_AREA_RATIO
+            and circularity < POCKET_FRAGMENT_MAX_CIRCULARITY
+        ):
+            rejected.append((x, y, bw, bh, f"pocketfrag={edge_dist:.1f}"))
             continue
 
         ar = bw / bh if bh > 0 else 0
