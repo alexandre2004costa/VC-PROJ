@@ -118,7 +118,7 @@ def get_contour_params():
 def build_displays(image, table_quad, carpet_quad, mp, cp):
     mask_quad = carpet_quad if carpet_quad is not None else table_quad
     ball_mask, hsv, pts, felt_h, felt_s, felt_v = build_mask(image, mask_quad, mp)
-    accepted, rejected = filter_contours(ball_mask, mask_quad, cp)
+    accepted, rejected = filter_contours(ball_mask, mask_quad, cp, hsv_image=hsv)
 
     # Helper: draw both quads on any image
     def draw_quads(img):
