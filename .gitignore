@@ -4,3 +4,4 @@ output
 /original_images
 __pycache__
 /eval_output
+/error_analysis
