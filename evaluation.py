@@ -5,18 +5,18 @@ import numpy as np
 from task1 import process_image
 
 BALL_CATEGORIES = {"Solid", "Striped", "Black", "Cue"}
-FELT_H_MARGIN  = 16
-FELT_S_MARGIN  = 68
+FELT_H_MARGIN  = 15
+FELT_S_MARGIN  = 66
 FELT_V_MARGIN  = 97
-DARK_S_MAX     = 40
-DARK_V_MAX     = 59
-ERODE_TABLE    = 1
+DARK_S_MAX     = 41
+DARK_V_MAX     = 57
+ERODE_TABLE    = 3
 MORPH_KERNEL   = 3
-AREA_MIN       = 268
-AREA_MAX       = 9345
-CIRCULARITY_MIN= 27
-ASPECT_MIN     = 35
-ASPECT_MAX     = 262
+AREA_MIN       = 271
+AREA_MAX       = 9724
+CIRCULARITY_MIN= 24
+ASPECT_MIN     = 47
+ASPECT_MAX     = 201
 
 
 # ── Load COCO annotations ──────────────────────────────────────────────────────
