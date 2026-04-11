@@ -8,18 +8,18 @@ from table_detect import detect_table
 from table import detect_table as detect_table_org
 
 BALL_CATEGORIES = {"Solid", "Striped", "Black", "Cue"}
-FELT_H_MARGIN  = 8
-FELT_S_MARGIN  = 40
-FELT_V_MARGIN  = 103
-DARK_S_MAX     = 60
-DARK_V_MAX     = 25
+FELT_H_MARGIN  = 15
+FELT_S_MARGIN  = 66
+FELT_V_MARGIN  = 97
+DARK_S_MAX     = 41
+DARK_V_MAX     = 57
 ERODE_TABLE    = 3
-MORPH_KERNEL   = 5
-AREA_MIN       = 150
-AREA_MAX       = 6000
-CIRCULARITY_MIN= 40
-ASPECT_MIN     = 25
-ASPECT_MAX     = 400
+MORPH_KERNEL   = 3
+AREA_MIN       = 271
+AREA_MAX       = 9724
+CIRCULARITY_MIN= 24
+ASPECT_MIN     = 47
+ASPECT_MAX     = 201
 
 def load_input(json_path):
     with open(json_path, "r") as f:
