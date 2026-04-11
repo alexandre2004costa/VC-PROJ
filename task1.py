@@ -58,22 +58,29 @@ def process_image(image_path, debug_dir,
                   area_max,
                   circularity_min,
                   aspect_min,
-                  aspect_max):
+                  aspect_max,
+                  table_params=None):
     image = cv2.imread(image_path)
     if image is None:
         raise ValueError(f"Erro a carregar imagem: {image_path}")
 
-    params = dict(
-        border_expand  = 30,
-        min_scan_scale = 15,   # × 0.01 → 0.30
-        max_scan_scale = 150,  # × 0.01 → 1.80
-        n_samples      = 20,
-        inlier_thresh  = 2,
-        min_offset     = 8,
-        canny_low  = 30,
-        canny_high = 100,
-        method     = 0,
-    )
+# Usa os parâmetros injetados, ou os de defeito se não forem passados
+    if table_params is None:
+        params = dict(
+            border_expand  = 30,
+            min_scan_scale = 15,
+            max_scan_scale = 150,
+            n_samples      = 20,
+            inlier_thresh  = 2,
+            min_offset     = 8,
+            canny_low  = 30,
+            canny_high = 100,
+            method     = 0,
+        )
+    else:
+        params = table_params
+
+
     table_quad, carpet_quad, mask, _ = detect_table(image.copy(), params)
     if table_quad is None or len(table_quad) != 4:
         fallback_table_quad, fallback_carpet_quad, fallback_mask = detect_table_org(image.copy())
@@ -121,10 +128,10 @@ def process_image(image_path, debug_dir,
         clean_w_t    = warped_table.copy()
         balls        = []
 
-    cv2.imwrite(debug_path, debug_image)
-    cv2.imwrite(mask_path, mask)
-    cv2.imwrite(warped_path, warped_table)
-    cv2.imwrite(warped_path2, clean_w_t)
+    #cv2.imwrite(debug_path, debug_image)
+    #cv2.imwrite(mask_path, mask)
+    #cv2.imwrite(warped_path, warped_table)
+    #cv2.imwrite(warped_path2, clean_w_t)
 
     return {
         "image_path": image_path,
