@@ -78,7 +78,7 @@ def fit_line_with_fallback(transition_pts, carpet_p1, carpet_p2, inlier_thresh=8
         inlier_pts = pts[mask_parallel]
         
         # 4. Evaluate if we have enough points to trust this 'rail'
-        print(f"Parallel inliers: {len(inlier_pts)} / {n}  (ratio: {len(inlier_pts)/n:.2f})")
+        #print(f"Parallel inliers: {len(inlier_pts)} / {n}  (ratio: {len(inlier_pts)/n:.2f})")
         if len(inlier_pts) / n >= parallel_min_ratio:
             # --- THE KEY CHANGE ---
             # We don't return d_guide. We calculate a new direction 
@@ -252,7 +252,7 @@ def detect_table_edges(image, approx_carpet,
 
     border_px_per_edge = estimate_border_px_per_edge(image.shape[:2], approx_carpet)
     
-    print("Estimated border pixels per edge:", border_px_per_edge)
+    #print("Estimated border pixels per edge:", border_px_per_edge)
     def outward_normal(p1, p2):
         edge     = p2 - p1
         length   = np.linalg.norm(edge)
