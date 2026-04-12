@@ -30,8 +30,9 @@ import os
 import glob
 import cv2
 import numpy as np
-from table import order_points
+from table import estimate_table_quad_by_view, order_points
 import math
+from split_images_by_view import build_felt_mask, classify_image_view
 
 # ── tuneable defaults ──────────────────────────────────────────────────────────
 DEFAULTS = dict(
@@ -464,6 +465,9 @@ def contour_to_quad(contour):
 
 def detect_table(image, params):
     hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+    view = params.get('view')
+    if view in (None, "unknown", "custom"):
+        view = classify_image_view(image)
 
     lower_blue = np.array([90, 130,  50])
     upper_blue = np.array([125, 255, 255])
@@ -511,6 +515,13 @@ def detect_table(image, params):
         if fallback_contour is not None:
             mask = fallback_mask
             table_contour = fallback_contour
+        else:
+            broad_mask = build_felt_mask(image)
+            broad_contours, _ = cv2.findContours(broad_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            broad_contour = find_table_contour(broad_contours, image.shape)
+            if broad_contour is not None:
+                mask = broad_mask
+                table_contour = broad_contour
 
     if table_contour is not None:
         quad = contour_to_quad(table_contour)
@@ -527,6 +538,17 @@ def detect_table(image, params):
         inlier_thresh_px = params['inlier_thresh'],
         min_scan_scale   = params['min_scan_scale'] / 100.0,
         max_scan_scale   = params['max_scan_scale'] / 100.0,
+    )
+
+    # Ajuste final por tipo de vista. O scan por cor encontra bem o pano e
+    # muitas bordas, mas a parte preta da mesa confunde-se com fundo/sombras.
+    # O modelo geometrico usa o pano como ancora e expande de forma diferente
+    # para top_down, front e side.
+    approx_expanded = estimate_table_quad_by_view(
+        image,
+        quad_ordered,
+        view,
+        scan_quad=approx_expanded,
     )
 
     if approx_expanded is None:

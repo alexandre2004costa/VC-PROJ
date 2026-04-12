@@ -87,13 +87,9 @@ def line_orientation_ratios(mask, min_line_length):
     return horizontal, vertical, diagonal
 
 
-def extract_view_features(image_path):
-    # Extrai medidas visuais da mesa sem usar qualquer informação do nome.
-    # Estas features são depois usadas pelas regras de classificação.
-    image = cv2.imread(str(image_path))
-    if image is None:
-        raise ValueError(f"Failed to load image: {image_path}")
-
+def extract_view_features_from_image(image):
+    # Extrai medidas visuais da mesa sem usar qualquer informacao do nome.
+    # Estas features sao depois usadas pelas regras de classificacao.
     image_h, image_w = image.shape[:2]
     mask = build_felt_mask(image)
     contour = largest_contour(mask)
@@ -139,6 +135,13 @@ def extract_view_features(image_path):
     }
 
 
+def extract_view_features(image_path):
+    image = cv2.imread(str(image_path))
+    if image is None:
+        raise ValueError(f"Failed to load image: {image_path}")
+    return extract_view_features_from_image(image)
+
+
 def classify_view(features):
     if features is None:
         return "unknown"
@@ -178,6 +181,14 @@ def classify_view(features):
     return "front"
 
 
+def classify_image_view(image):
+    return classify_view(extract_view_features_from_image(image))
+
+
+def classify_image_path(image_path):
+    return classify_view(extract_view_features(image_path))
+
+
 def collect_images(input_dir):
     # Só considera ficheiros de imagem diretamente dentro da pasta indicada.
     return sorted(
@@ -198,7 +209,7 @@ def split_images(input_dir, output_dir, move=False):
     }
 
     for image_path in collect_images(input_dir):
-        view = classify_view(extract_view_features(image_path))
+        view = classify_image_path(image_path)
         manifest["categories"].setdefault(view, [])
         category_dir = output_dir / view
         category_dir.mkdir(parents=True, exist_ok=True)
