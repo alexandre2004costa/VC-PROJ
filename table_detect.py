@@ -45,51 +45,332 @@ WINDOW      = "detect_table_tester"
 CTRL_WINDOW = "controls"
 WARP_WIDTH  = 1000
 WARP_HEIGHT = 500
+RATIO_TRACKBAR_SCALE = 100
+RATIO_TRACKBAR_MAX   = 400
+EDGE_NAMES = ("top", "right", "bottom", "left")
+EDITABLE_RATIO_VIEWS = ("front", "side")
+LINE_SUPPORT_MIN_RATIO = 0.20
+LINE_SUPPORT_MIN_COUNT = 3
+RAY_OVERRIDE_MIN_EXTRA_RATIO = 0.10
+RAY_OVERRIDE_MIN_EXTRA_COUNT = 2
+RAY_OVERRIDE_MEAN_DIST_MARGIN = 0.35
+BAND_GUARD_PX = 1.0
 
+# ── Physical table constants (standard 9-ft pool table) ───────────────────────
+# All measurements in mm. Adjust if you're shooting a different table size.
+TABLE_REAL = {
+    "long":  {"carpet": 2540, "total": 2946},   # playing surface / outer frame
+    "short": {"carpet": 1270, "total": 1676},
+}
+BORDER_MM = 0.5 * (TABLE_REAL["long"]["total"] - TABLE_REAL["long"]["carpet"])
+
+# Hardcoded border-ratio presets you can tune by hand.
+# Values are relative to the mean projected rail thickness estimated from the
+# carpet quad for the current image.
+#
+# Edge order:
+#   0 = top    (TL -> TR)
+#   1 = right  (TR -> BR)
+#   2 = bottom (BR -> BL)
+#   3 = left   (BL -> TL)
+#
+# For each edge, the tuple is (start_ratio, end_ratio).
+# The side profile assumes the closer lateral rail is on the LEFT; if the
+# closer rail is on the right, the code mirrors the profile automatically.
+BORDER_RATIO_PRESETS = {
+    "top_down": [ # This must stay fixed
+        (1.00, 1.00),
+        (1.00, 1.00),
+        (1.00, 1.00),
+        (1.00, 1.00),
+    ],
+    "front": [
+        (0.20, 0.20),
+        (0.70, 1.00),
+        (1.55, 1.55),
+        (1.00, 0.70),
+    ],
+    "side": [
+        (0.80, 0.62),
+        (0.30, 0.50),
+        (1.45, 1.95),
+        (1.00, 0.62),
+    ],
+}
+
+
+def ratio_param_key(view, edge_name, endpoint):
+    return f"{view}_{edge_name}_{endpoint}"
+
+
+def ratio_defaults_from_presets():
+    defaults = {}
+    for view in EDITABLE_RATIO_VIEWS:
+        for edge_name, (start_ratio, end_ratio) in zip(EDGE_NAMES, BORDER_RATIO_PRESETS[view]):
+            defaults[ratio_param_key(view, edge_name, "start")] = int(round(start_ratio * RATIO_TRACKBAR_SCALE))
+            defaults[ratio_param_key(view, edge_name, "end")] = int(round(end_ratio * RATIO_TRACKBAR_SCALE))
+    return defaults
+
+
+DEFAULTS.update(ratio_defaults_from_presets())
 
 # ══════════════════════════════════════════════════════════════════════════════
 # RANSAC line fitter
 # ══════════════════════════════════════════════════════════════════════════════
-def fit_line_with_fallback(transition_pts, carpet_p1, carpet_p2, inlier_thresh=8.0, parallel_min_ratio=0.7):
-    pts = np.array(transition_pts, dtype=np.float64)
-    n = len(pts)
-    if n < 2:
+def intersect_infinite_lines(p1, d1, p2, d2):
+    cross = d1[0] * d2[1] - d1[1] * d2[0]
+    if abs(cross) < 1e-10:
+        return None
+    diff = p2 - p1
+    t = (diff[0] * d2[1] - diff[1] * d2[0]) / cross
+    return p1 + t * d1
+
+
+def line_from_edge_offsets(p1, p2, normal, start_offset, end_offset):
+    start_pt = p1 + normal * float(start_offset)
+    end_pt = p2 + normal * float(end_offset)
+    direction = end_pt - start_pt
+    length = np.linalg.norm(direction)
+    if length < 1e-6:
+        return None
+    return start_pt, direction / length
+
+
+def clamp_offsets_to_band(start_offset, end_offset, scan_range, scan_limit):
+    start_low = float(scan_range[0])
+    start_high = float(scan_limit[0])
+    end_low = float(scan_range[1])
+    end_high = float(scan_limit[1])
+
+    if start_high - start_low > 2.0 * BAND_GUARD_PX:
+        start_low += BAND_GUARD_PX
+        start_high -= BAND_GUARD_PX
+    if end_high - end_low > 2.0 * BAND_GUARD_PX:
+        end_low += BAND_GUARD_PX
+        end_high -= BAND_GUARD_PX
+
+    return (
+        float(np.clip(start_offset, start_low, start_high)),
+        float(np.clip(end_offset,   end_low, end_high)),
+    )
+
+
+def line_offsets_against_edge(line, carpet_p1, carpet_p2, normal):
+    if line is None:
         return None
 
-    # --- PHASE 1: FIND POINTS ALIGNED WITH CARPET ---
-    carpet_dir = carpet_p2 - carpet_p1
-    carpet_len = np.linalg.norm(carpet_dir)
-    
-    if carpet_len > 1e-6:
-        # 1. Normalize the 'guide' direction from the carpet
-        d_guide = carpet_dir / carpet_len
-        normal_guide = np.array([-d_guide[1], d_guide[0]])
-        
-        # 2. Calculate offsets to find the 'consensus' rail position
-        offsets = pts @ normal_guide
-        best_offset = np.median(offsets)
-        
-        # 3. Create a mask for points that follow the carpet's general flow
-        dists = np.abs(offsets - best_offset)
-        mask_parallel = dists < inlier_thresh
-        inlier_pts = pts[mask_parallel]
-        
-        # 4. Evaluate if we have enough points to trust this 'rail'
-        if len(inlier_pts) / n >= parallel_min_ratio:
-            # --- THE KEY CHANGE ---
-            # We don't return d_guide. We calculate a new direction 
-            # based ONLY on the points that survived the parallel filter.
-            vx, vy, x0, y0 = cv2.fitLine(inlier_pts.astype(np.float32), cv2.DIST_L2, 0, 0.01, 0.01)
-            
-            refined_anchor = np.array([x0[0], y0[0]])
-            refined_dir = np.array([vx[0], vy[0]])
-            
-            return (refined_anchor, refined_dir)
+    anchor, direction = line
+    hit_start = intersect_infinite_lines(anchor, direction, carpet_p1, normal)
+    hit_end = intersect_infinite_lines(anchor, direction, carpet_p2, normal)
+    if hit_start is None or hit_end is None:
+        return None
 
-    # --- PHASE 2: FALLBACK ---
-    # If the points don't cluster parallel to the carpet at all, 
-    # run your original RANSAC to look for ANY line.
-    return fit_line_from_hits_ransac(transition_pts, inlier_thresh=inlier_thresh)
+    return (
+        float(np.dot(hit_start - carpet_p1, normal)),
+        float(np.dot(hit_end   - carpet_p2, normal)),
+    )
+
+
+def constrain_line_to_scan_band(line, carpet_p1, carpet_p2, normal, scan_range, scan_limit):
+    offsets = line_offsets_against_edge(line, carpet_p1, carpet_p2, normal)
+    if offsets is None:
+        return None, None
+
+    start_offset, end_offset = clamp_offsets_to_band(
+        offsets[0],
+        offsets[1],
+        scan_range,
+        scan_limit,
+    )
+    constrained = line_from_edge_offsets(
+        carpet_p1,
+        carpet_p2,
+        normal,
+        start_offset,
+        end_offset,
+    )
+    return constrained, (start_offset, end_offset)
+
+
+def evaluate_line_support(transition_pts, line, inlier_thresh):
+    total = len(transition_pts)
+    if line is None or total == 0:
+        return {
+            "count": 0,
+            "total": total,
+            "ratio": 0.0,
+            "mean_dist": float("inf"),
+        }
+
+    pts = np.array(transition_pts, dtype=np.float64)
+    anchor, direction = line
+    length = np.linalg.norm(direction)
+    if length < 1e-6:
+        return {
+            "count": 0,
+            "total": total,
+            "ratio": 0.0,
+            "mean_dist": float("inf"),
+        }
+
+    direction = direction / length
+    normal = np.array([-direction[1], direction[0]])
+    dists = np.abs((pts - anchor) @ normal)
+    inlier_mask = dists <= inlier_thresh
+    inlier_count = int(np.sum(inlier_mask))
+    if inlier_count > 0:
+        mean_dist = float(np.mean(dists[inlier_mask]))
+    else:
+        mean_dist = float(np.mean(dists))
+
+    return {
+        "count": inlier_count,
+        "total": total,
+        "ratio": inlier_count / total,
+        "mean_dist": mean_dist,
+    }
+
+
+def required_line_support(total_hits):
+    if total_hits < 2:
+        return 2
+    return min(
+        total_hits,
+        max(LINE_SUPPORT_MIN_COUNT, int(np.ceil(total_hits * LINE_SUPPORT_MIN_RATIO))),
+    )
+
+
+def should_prefer_ray_candidate(ray_support, parallel_support):
+    if ray_support["count"] > parallel_support["count"]:
+        extra_needed = max(
+            RAY_OVERRIDE_MIN_EXTRA_COUNT,
+            int(np.ceil(ray_support["total"] * RAY_OVERRIDE_MIN_EXTRA_RATIO)),
+        )
+        if ray_support["count"] >= parallel_support["count"] + extra_needed:
+            return True
+
+    if ray_support["count"] == parallel_support["count"]:
+        if ray_support["mean_dist"] + RAY_OVERRIDE_MEAN_DIST_MARGIN < parallel_support["mean_dist"]:
+            return True
+
+    return False
+
+
+def fit_line_with_fallback(
+    transition_pts,
+    carpet_p1,
+    carpet_p2,
+    normal,
+    scan_range,
+    scan_limit,
+    inlier_thresh=8.0,
+):
+    total_hits = len(transition_pts)
+    needed_support = required_line_support(total_hits)
+    mid_start = 0.5 * (scan_range[0] + scan_limit[0])
+    mid_end = 0.5 * (scan_range[1] + scan_limit[1])
+    shared_low = max(scan_range[0], scan_range[1])
+    shared_high = min(scan_limit[0], scan_limit[1])
+
+    parallel_line = None
+    parallel_offsets = None
+    if shared_low <= shared_high:
+        middle_offset = float(np.clip(0.5 * (mid_start + mid_end), shared_low, shared_high))
+        parallel_line = line_from_edge_offsets(
+            carpet_p1,
+            carpet_p2,
+            normal,
+            middle_offset,
+            middle_offset,
+        )
+        parallel_offsets = (middle_offset, middle_offset)
+
+    parallel_support = evaluate_line_support(transition_pts, parallel_line, inlier_thresh)
+
+    pts = np.array(transition_pts, dtype=np.float64)
+    ray_line = fit_line_from_hits_ransac(transition_pts, inlier_thresh=inlier_thresh) if len(pts) >= 2 else None
+    constrained_line = None
+    constrained_offsets = None
+    if ray_line is not None:
+        constrained_line, constrained_offsets = constrain_line_to_scan_band(
+            ray_line,
+            carpet_p1,
+            carpet_p2,
+            normal,
+            scan_range,
+            scan_limit,
+        )
+    ray_support = evaluate_line_support(transition_pts, constrained_line, inlier_thresh)
+
+    parallel_ok = parallel_line is not None and parallel_support["count"] >= needed_support
+    ray_ok = constrained_line is not None and ray_support["count"] >= needed_support
+
+    debug = {
+        "needed": needed_support,
+        "parallel": parallel_support,
+        "rays": ray_support,
+    }
+
+    if parallel_ok and ray_ok:
+        if should_prefer_ray_candidate(ray_support, parallel_support):
+            debug["chosen"] = ray_support
+            return constrained_line, "rays", constrained_offsets, debug
+        debug["chosen"] = parallel_support
+        return parallel_line, "parallel", parallel_offsets, debug
+
+    if parallel_ok:
+        debug["chosen"] = parallel_support
+        return parallel_line, "parallel", parallel_offsets, debug
+
+    if ray_ok:
+        debug["chosen"] = ray_support
+        return constrained_line, "rays", constrained_offsets, debug
+
+    return None, "none", None, debug
+
+
+def constrain_quad_to_scan_band(candidate_quad, debug_edges):
+    if candidate_quad is None or len(debug_edges) != 4:
+        return None
+
+    pts = np.array(candidate_quad, dtype=np.float64).reshape(4, 2)
+    constrained_lines = []
+
+    for i, edge_info in enumerate(debug_edges):
+        # Corner order is [top-right, bottom-right, bottom-left, top-left].
+        # Edge i therefore runs from corner (i-1) to corner i.
+        edge_start = pts[(i - 1) % 4]
+        edge_end = pts[i]
+        edge_vec = edge_end - edge_start
+        edge_len = np.linalg.norm(edge_vec)
+        candidate_line = None
+        if edge_len >= 1e-6:
+            candidate_line = (edge_start, edge_vec / edge_len)
+
+        constrained_line, _ = constrain_line_to_scan_band(
+            candidate_line,
+            edge_info["p1"],
+            edge_info["p2"],
+            edge_info["normal"],
+            edge_info["scan_range"],
+            edge_info["scan_limit"],
+        )
+        if constrained_line is None:
+            constrained_line = edge_info.get("fitted_line")
+        if constrained_line is None:
+            return None
+        constrained_lines.append(constrained_line)
+
+    new_pts = []
+    for i in range(4):
+        p1, d1 = constrained_lines[i]
+        p2, d2 = constrained_lines[(i + 1) % 4]
+        pt = intersect_infinite_lines(p1, d1, p2, d2)
+        if pt is None:
+            return None
+        new_pts.append(pt)
+
+    return np.array(new_pts, dtype=np.int32).reshape(-1, 1, 2)
 
 
 def resolve_view(image, params=None):
@@ -211,22 +492,91 @@ def expand_polygon(approx, expand_px):
 
     return np.array(new_pts, dtype=np.int32).reshape(-1, 1, 2)
 
-# ── Physical table constants (standard 9-ft pool table) ───────────────────────
-# All measurements in mm. Adjust if you're shooting a different table size.
-TABLE_REAL = {
-    "long":  {"carpet": 2540, "total": 2946},   # playing surface / outer frame
-    "short": {"carpet": 1270, "total": 1676},
-}
-# border ratio = (total - carpet) / (2 * total)  →  fraction of total that is ONE border
-BORDER_RATIO_LONG  = (TABLE_REAL["long"]["total"]  - TABLE_REAL["long"]["carpet"])  / (2 * TABLE_REAL["long"]["total"])
-BORDER_RATIO_SHORT = (TABLE_REAL["short"]["total"] - TABLE_REAL["short"]["carpet"]) / (2 * TABLE_REAL["short"]["total"])
-# ≈ 0.139 and ≈ 0.245 respectively
 
-def estimate_border_px_per_edge(approx_carpet):
+def point_line_distance(point, line_p1, line_p2):
+    edge = line_p2 - line_p1
+    length = np.linalg.norm(edge)
+    if length < 1e-6:
+        return 0.0
+    normal = np.array([-edge[1], edge[0]], dtype=np.float64) / length
+    return float(abs(np.dot(point - line_p1, normal)))
+
+
+def project_outer_table_quad_from_carpet(approx_carpet):
+    carpet_quad = order_points(approx_carpet.reshape(4, 2)).astype(np.float32)
+
+    carpet_rect = np.array([
+        [0.0, 0.0],
+        [TABLE_REAL["long"]["carpet"], 0.0],
+        [TABLE_REAL["long"]["carpet"], TABLE_REAL["short"]["carpet"]],
+        [0.0, TABLE_REAL["short"]["carpet"]],
+    ], dtype=np.float32)
+    outer_rect = np.array([
+        [-BORDER_MM, -BORDER_MM],
+        [TABLE_REAL["long"]["carpet"] + BORDER_MM, -BORDER_MM],
+        [TABLE_REAL["long"]["carpet"] + BORDER_MM, TABLE_REAL["short"]["carpet"] + BORDER_MM],
+        [-BORDER_MM, TABLE_REAL["short"]["carpet"] + BORDER_MM],
+    ], dtype=np.float32)
+
+    homography = cv2.getPerspectiveTransform(carpet_rect, carpet_quad)
+    outer_quad = cv2.perspectiveTransform(outer_rect.reshape(1, -1, 2), homography)[0]
+    return carpet_quad.astype(np.float64), outer_quad.astype(np.float64)
+
+
+def mirror_ratio_profile(profile):
     return [
-        np.linalg.norm(approx_carpet[(i + 1) % 4] - approx_carpet[i]) * (BORDER_RATIO_LONG if i % 2 == 0 else BORDER_RATIO_SHORT)
-        for i in range(4)
+        tuple(reversed(profile[0])),
+        tuple(reversed(profile[3])),
+        tuple(reversed(profile[2])),
+        tuple(reversed(profile[1])),
     ]
+
+
+def ratio_profile_for_view(view, approx_carpet, params=None):
+    base_profile = BORDER_RATIO_PRESETS.get(view, BORDER_RATIO_PRESETS["front"])
+    profile = []
+
+    for edge_name, edge_ratios in zip(EDGE_NAMES, base_profile):
+        if params is not None and view in EDITABLE_RATIO_VIEWS:
+            start_ratio = params[ratio_param_key(view, edge_name, "start")] / RATIO_TRACKBAR_SCALE
+            end_ratio = params[ratio_param_key(view, edge_name, "end")] / RATIO_TRACKBAR_SCALE
+            profile.append((start_ratio, end_ratio))
+        else:
+            profile.append(tuple(edge_ratios))
+
+    if view != "side":
+        return profile
+
+    pts = order_points(approx_carpet.reshape(4, 2)).astype(np.float64)
+    _, right_len, _, left_len = quad_edge_lengths(pts)
+    return mirror_ratio_profile(profile) if right_len > left_len else profile
+
+
+def estimate_border_px_per_edge(approx_carpet, view, params=None):
+    carpet_quad, outer_quad = project_outer_table_quad_from_carpet(approx_carpet)
+
+    planar_ranges = []
+    for i in range(4):
+        carpet_p1 = carpet_quad[i]
+        carpet_p2 = carpet_quad[(i + 1) % 4]
+        outer_p1 = outer_quad[i]
+        outer_p2 = outer_quad[(i + 1) % 4]
+        planar_ranges.append((
+            max(4.0, point_line_distance(carpet_p1, outer_p1, outer_p2)),
+            max(4.0, point_line_distance(carpet_p2, outer_p1, outer_p2)),
+        ))
+
+    base_border_px = max(4.0, float(np.mean(planar_ranges)))
+    ratio_profile = ratio_profile_for_view(view, approx_carpet, params)
+
+    predicted_ranges = []
+    for start_ratio, end_ratio in ratio_profile:
+        predicted_ranges.append((
+            max(4.0, base_border_px * float(start_ratio)),
+            max(4.0, base_border_px * float(end_ratio)),
+        ))
+
+    return predicted_ranges, predicted_ranges
 
 def fit_line_from_hits_ransac(transition_pts, n_iter=500, inlier_thresh=4.0):
     pts = np.array(transition_pts, dtype=np.float64)
@@ -263,6 +613,8 @@ def fit_line_from_hits_ransac(transition_pts, n_iter=500, inlier_thresh=4.0):
     return best_line
 
 def detect_table_edges(image, approx_carpet,
+                       view="unknown",
+                       params=None,
                        n_samples=20,
                        inlier_thresh_px=4,
                        min_scan_scale=0.3,
@@ -276,8 +628,7 @@ def detect_table_edges(image, approx_carpet,
     n            = len(pts)
     centroid     = pts.mean(axis=0)
 
-    border_px_per_edge = estimate_border_px_per_edge(approx_carpet)
-    
+    min_border_px_per_edge, max_border_px_per_edge = estimate_border_px_per_edge(approx_carpet, view, params)
     def outward_normal(p1, p2):
         edge     = p2 - p1
         length   = np.linalg.norm(edge)
@@ -309,18 +660,15 @@ def detect_table_edges(image, approx_carpet,
         return p1 + t * d1
 
     fitted_lines = []
-    debug_rays   = []
+    debug_edges  = []
 
     for i in range(n):
         p1         = pts[i]
         p2         = pts[(i + 1) % n]
         normal     = outward_normal(p1, p2)
 
-        border_est    = border_px_per_edge[i]
-        edge_min_scan = int(min_scan_px) if min_scan_px is not None \
-                        else max(2, int(border_est * min_scan_scale))
-        edge_max_scan = int(max_scan_px) if max_scan_px is not None \
-                        else max(edge_min_scan + 5, int(border_est * max_scan_scale))
+        min_border_start, min_border_end = min_border_px_per_edge[i]
+        max_border_start, max_border_end = max_border_px_per_edge[i]
 
         transition_pts = []
         edge_rays      = []
@@ -329,6 +677,12 @@ def detect_table_edges(image, approx_carpet,
             t      = j / max(n_samples - 1, 1)
             sample = p1 + t * (p2 - p1)
             hit    = None
+            min_border_est = (1.0 - t) * min_border_start + t * min_border_end
+            max_border_est = (1.0 - t) * max_border_start + t * max_border_end
+            edge_min_scan = int(min_scan_px) if min_scan_px is not None \
+                            else max(2, int(min_border_est * min_scan_scale))
+            edge_max_scan = int(max_scan_px) if max_scan_px is not None \
+                            else max(edge_min_scan + 5, int(max_border_est * max_scan_scale))
 
             for step in range(1, edge_max_scan + 1):
                 probe  = sample + normal * step
@@ -342,22 +696,51 @@ def detect_table_edges(image, approx_carpet,
             if hit is not None:
                 transition_pts.append(hit)
 
-        debug_rays.append(edge_rays)
-        
-        # Fit one outer boundary line from the transition hits for this edge.
-        line = None
-        if len(transition_pts) >= 2:
-            line = fit_line_with_fallback(
-                transition_pts, 
-                carpet_p1=p1, 
-                carpet_p2=p2, 
-                inlier_thresh=inlier_thresh_px,
+        scan_range = (
+            (max(2, int(min_border_start * min_scan_scale)), max(2, int(min_border_end * min_scan_scale)))
+            if min_scan_px is None else (int(min_scan_px), int(min_scan_px))
+        )
+        scan_limit = (
+            (
+                max(
+                    max(2, int(min_border_start * min_scan_scale)) + 5,
+                    int(max_border_start * max_scan_scale),
+                ),
+                max(
+                    max(2, int(min_border_end * min_scan_scale)) + 5,
+                    int(max_border_end * max_scan_scale),
+                ),
             )
-            
+            if max_scan_px is None else (int(max_scan_px), int(max_scan_px))
+        )
+
+        debug_edges.append({
+            "p1": p1.copy(),
+            "p2": p2.copy(),
+            "normal": normal.copy(),
+            "rays": edge_rays,
+            "min_range": (float(min_border_start), float(min_border_end)),
+            "max_range": (float(max_border_start), float(max_border_end)),
+            "scan_range": scan_range,
+            "scan_limit": scan_limit,
+        })
+        
+        line, fit_mode, fitted_offsets, fit_debug = fit_line_with_fallback(
+            transition_pts,
+            carpet_p1=p1,
+            carpet_p2=p2,
+            normal=normal,
+            scan_range=scan_range,
+            scan_limit=scan_limit,
+            inlier_thresh=inlier_thresh_px,
+        )
+        debug_edges[-1]["fit_mode"] = fit_mode
+        debug_edges[-1]["fitted_offsets"] = fitted_offsets
+        debug_edges[-1]["fit_debug"] = fit_debug
         fitted_lines.append(line)
 
     if any(fl is None for fl in fitted_lines):
-        return None, debug_rays
+        return None, debug_edges
 
     new_pts = []
     for i in range(4):
@@ -365,10 +748,17 @@ def detect_table_edges(image, approx_carpet,
         p2, d2 = fitted_lines[(i + 1) % 4]
         pt = line_intersect(p1, d1, p2, d2)
         if pt is None:
-            return None, debug_rays
+            return None, debug_edges
         new_pts.append(pt)
 
-    return np.array(new_pts, dtype=np.int32).reshape(-1, 1, 2), debug_rays
+    for edge_info, line in zip(debug_edges, fitted_lines):
+        if line is not None:
+            anchor, direction = line
+            edge_info["fitted_line"] = (anchor.copy(), direction.copy())
+        else:
+            edge_info["fitted_line"] = None
+
+    return np.array(new_pts, dtype=np.int32).reshape(-1, 1, 2), debug_edges
 
 def find_table_contour(contours, image_shape):
     h, w = image_shape[:2]
@@ -543,8 +933,10 @@ def detect_table(image, params):
         return None, None, None, None
     
 
-    approx_expanded, debug_rays = detect_table_edges(
+    scan_quad, debug_rays = detect_table_edges(
         image, quad_ordered,
+        view             = view,
+        params           = params,
         n_samples        = params['n_samples'],
         inlier_thresh_px = params['inlier_thresh'],
         min_scan_scale   = params['min_scan_scale'] / 100.0,
@@ -559,13 +951,19 @@ def detect_table(image, params):
         image,
         quad_ordered,
         view,
-        scan_quad=approx_expanded,
+        scan_quad=scan_quad,
     )
+
+    if approx_expanded is not None:
+        approx_expanded = constrain_quad_to_scan_band(approx_expanded, debug_rays)
+
+    if approx_expanded is None:
+        approx_expanded = scan_quad
 
     if approx_expanded is None:
         approx_expanded = expand_polygon(quad_ordered, params['border_expand'])
 
-    return approx_expanded, quad_ordered, mask, debug_rays
+    return approx_expanded, quad_ordered, mask, debug_rays, scan_quad
 
 
 
@@ -583,15 +981,28 @@ def put_text(img, text, pos, scale=0.52, color=(255, 255, 255), thickness=1):
 
 
 def build_views(image, params):
-    table_quad, carpet_quad, mask, debug_data = detect_table(image, params)
+    table_quad, carpet_quad, mask, debug_data, scan_quad = detect_table(image, params)
     view = resolve_view(image, params)
     warped_table, warp_src = warp_table_view_consistent(image, table_quad, view)
 
-    def draw_quads(img):
-        if table_quad  is not None:
-            cv2.polylines(img, [table_quad],  True, (255,   0,   0), 2)
+    def draw_quads(img, table_quad_override=None):
+        table_to_draw = table_quad if table_quad_override is None else table_quad_override
+        if table_to_draw is not None:
+            cv2.polylines(img, [table_to_draw],  True, (255,   0,   0), 2)
         if carpet_quad is not None:
             cv2.polylines(img, [carpet_quad], True, (0,   255, 255), 2)
+
+    def draw_offset_line(img, edge_info, key, color, thickness):
+        start, end = edge_info[key]
+        p1 = edge_info["p1"] + edge_info["normal"] * start
+        p2 = edge_info["p2"] + edge_info["normal"] * end
+        cv2.line(
+            img,
+            tuple(np.int32(np.round(p1))),
+            tuple(np.int32(np.round(p2))),
+            color,
+            thickness,
+        )
 
     status = (f"border={params['border_expand']}  "
             f"min_scan_scale={params['min_scan_scale']/100:.2f}  "
@@ -630,18 +1041,49 @@ def build_views(image, params):
     scan_dbg = image.copy()
 
     edge_colors = [(0, 200, 255), (255, 100, 0), (0, 255, 100), (200, 0, 255)]
-    for edge_idx, edge_rays in enumerate(debug_data):
+    for edge_idx, edge_info in enumerate(debug_data):
         col = edge_colors[edge_idx % len(edge_colors)]
-        for (sample, hit) in edge_rays:
+        draw_offset_line(scan_dbg, edge_info, "scan_range", (0, 255, 0), 2)
+        draw_offset_line(scan_dbg, edge_info, "scan_limit", (0, 0, 255), 2)
+
+        p1 = edge_info["p1"]
+        p2 = edge_info["p2"]
+        mid = 0.5 * (p1 + p2)
+        scan_limit_mid = 0.5 * sum(edge_info["scan_limit"])
+        text_pt = tuple(np.int32(np.round(mid + edge_info["normal"] * (scan_limit_mid + 18))))
+        pred_start, pred_end = edge_info["min_range"]
+        scan_min_start, scan_min_end = edge_info["scan_range"]
+        scan_max_start, scan_max_end = edge_info["scan_limit"]
+        fit_mode = edge_info.get("fit_mode", "none")
+        fit_debug = edge_info.get("fit_debug", {})
+        parallel_support = fit_debug.get("parallel")
+        ray_support = fit_debug.get("rays")
+        needed_support = fit_debug.get("needed")
+        support_txt = ""
+        if parallel_support is not None and ray_support is not None and needed_support is not None:
+            support_txt = (
+                f"  h p{parallel_support['count']}"
+                f" r{ray_support['count']}"
+                f" req{needed_support}"
+            )
+        label = (
+            f"e{edge_idx} {fit_mode}  p {int(round(pred_start))}->{int(round(pred_end))}  "
+            f"s {scan_min_start}->{scan_min_end}/{scan_max_start}->{scan_max_end}"
+            f"{support_txt}"
+        )
+        put_text(scan_dbg, label, text_pt, scale=0.42, color=(235, 235, 235), thickness=1)
+
+        for (sample, hit) in edge_info["rays"]:
             sx, sy = int(round(sample[0])), int(round(sample[1]))
             cv2.circle(scan_dbg, (sx, sy), 2, col, -1)
             if hit is not None:
                 hx, hy = int(round(hit[0])), int(round(hit[1]))
                 cv2.line(scan_dbg, (sx, sy), (hx, hy), col, 1)
                 cv2.circle(scan_dbg, (hx, hy), 3, (0, 255, 0), -1)
-    put_text(scan_dbg, "VIEW: SCAN DEBUG (Ray)  |  coloured rays  green=transition hit", (10, 22))
-    put_text(scan_dbg, status, (10, 44), scale=0.42, color=(200, 200, 200))
-    draw_quads(scan_dbg)
+    put_text(scan_dbg, "VIEW: SCAN DEBUG  |  rays=edge colors  green dots=transition hit", (10, 22))
+    put_text(scan_dbg, "scan min=green  scan max=red", (10, 44), scale=0.42, color=(220, 220, 220))
+    put_text(scan_dbg, status, (10, 66), scale=0.42, color=(200, 200, 200))
+    draw_quads(scan_dbg, table_quad_override=scan_quad)
 
     # ── WARP ───────────────────────────────────────────────────────────────────
     warp_view = warped_table.copy()
@@ -660,7 +1102,7 @@ def build_views(image, params):
 
 def create_controls():
     cv2.namedWindow(CTRL_WINDOW, cv2.WINDOW_NORMAL)
-    cv2.resizeWindow(CTRL_WINDOW, 500, 300)
+    cv2.resizeWindow(CTRL_WINDOW, 700, 1000)
 
     bars = [
         ("border_expand",  DEFAULTS['border_expand'],  150),
@@ -669,6 +1111,18 @@ def create_controls():
         ("n_samples",      DEFAULTS['n_samples'],      1000),
         ("inlier_thresh",  DEFAULTS['inlier_thresh'],   30),
     ]
+    for view in EDITABLE_RATIO_VIEWS:
+        for edge_name in EDGE_NAMES:
+            bars.append((
+                ratio_param_key(view, edge_name, "start"),
+                DEFAULTS[ratio_param_key(view, edge_name, "start")],
+                RATIO_TRACKBAR_MAX,
+            ))
+            bars.append((
+                ratio_param_key(view, edge_name, "end"),
+                DEFAULTS[ratio_param_key(view, edge_name, "end")],
+                RATIO_TRACKBAR_MAX,
+            ))
     for name, default, maxval in bars:
         cv2.createTrackbar(name, CTRL_WINDOW, default, maxval, lambda x: None)
 
