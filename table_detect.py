@@ -5,7 +5,7 @@ Standalone tester for the detect_table + detect_table_edges pipeline.
 Features a live trackbar panel so every parameter can be tuned in real time.
 
 Controls:
-  V        — cycle view  (RESULT → MASK → EDGES → SCAN DEBUG)
+  V        — cycle view  (RESULT → MASK → EDGES → SCAN DEBUG → WARP)
   N / →    — next image
   P / ←    — previous image
   S        — save current view as PNG
@@ -13,11 +13,10 @@ Controls:
 
 Trackbars (live, no key needed):
   border_expand   — fallback fixed expansion when scan fails
-  min_scan        — skip hits closer than this to the carpet edge
-  max_scan        — how far outward each ray travels
+  min_scan_scale  — skip hits too close to the carpet edge
+  max_scan_scale  — how far outward each ray travels
   n_samples       — number of rays cast per edge
   inlier_thresh   — RANSAC: how close a hit must be to the winning offset
-  min_offset      — RANSAC: minimum accepted offset from carpet edge
 
 Usage:
   python test_detect_table.py                     # uses current directory
@@ -31,7 +30,6 @@ import glob
 import cv2
 import numpy as np
 from table import estimate_table_quad_by_view, order_points
-import math
 from split_images_by_view import build_felt_mask, classify_image_view
 
 # ── tuneable defaults ──────────────────────────────────────────────────────────
@@ -41,14 +39,12 @@ DEFAULTS = dict(
     max_scan_scale = 150,  # × 0.01 → 1.80
     n_samples      = 400,
     inlier_thresh  = 2,
-    min_offset     = 8,
-    canny_low  = 30,
-    canny_high = 100,
-    method     = 0,
 )
 
 WINDOW      = "detect_table_tester"
 CTRL_WINDOW = "controls"
+WARP_WIDTH  = 1000
+WARP_HEIGHT = 500
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -58,7 +54,7 @@ def fit_line_with_fallback(transition_pts, carpet_p1, carpet_p2, inlier_thresh=8
     pts = np.array(transition_pts, dtype=np.float64)
     n = len(pts)
     if n < 2:
-        return None, None
+        return None
 
     # --- PHASE 1: FIND POINTS ALIGNED WITH CARPET ---
     carpet_dir = carpet_p2 - carpet_p1
@@ -79,7 +75,6 @@ def fit_line_with_fallback(transition_pts, carpet_p1, carpet_p2, inlier_thresh=8
         inlier_pts = pts[mask_parallel]
         
         # 4. Evaluate if we have enough points to trust this 'rail'
-        #print(f"Parallel inliers: {len(inlier_pts)} / {n}  (ratio: {len(inlier_pts)/n:.2f})")
         if len(inlier_pts) / n >= parallel_min_ratio:
             # --- THE KEY CHANGE ---
             # We don't return d_guide. We calculate a new direction 
@@ -89,7 +84,7 @@ def fit_line_with_fallback(transition_pts, carpet_p1, carpet_p2, inlier_thresh=8
             refined_anchor = np.array([x0[0], y0[0]])
             refined_dir = np.array([vx[0], vy[0]])
             
-            return (refined_anchor, refined_dir), inlier_pts
+            return (refined_anchor, refined_dir)
 
     # --- PHASE 2: FALLBACK ---
     # If the points don't cluster parallel to the carpet at all, 
@@ -97,49 +92,82 @@ def fit_line_with_fallback(transition_pts, carpet_p1, carpet_p2, inlier_thresh=8
     return fit_line_from_hits_ransac(transition_pts, inlier_thresh=inlier_thresh)
 
 
-def fit_line_ransac(points, normal, carpet_mid,
-                    inlier_thresh_px=4, min_offset_px=8, min_scan_px=5,
-                    n_iter=100):
+def resolve_view(image, params=None):
+    view = params.get("view") if params is not None else None
+    if view in (None, "unknown", "custom"):
+        view = classify_image_view(image)
+    return view
+
+
+def rotate_warp_order(pts, quarter_turns):
+    quarter_turns %= 4
+    if quarter_turns == 0:
+        return pts
+    if quarter_turns == 1:
+        return pts[[3, 0, 1, 2]]
+    if quarter_turns == 2:
+        return pts[[2, 3, 0, 1]]
+    return pts[[1, 2, 3, 0]]
+
+
+def quad_edge_lengths(pts):
+    return (
+        np.linalg.norm(pts[1] - pts[0]),
+        np.linalg.norm(pts[2] - pts[1]),
+        np.linalg.norm(pts[2] - pts[3]),
+        np.linalg.norm(pts[3] - pts[0]),
+    )
+
+
+def order_points_for_warp(table_quad, view):
     """
-    Finds the outward offset (along `normal`) supported by the most hit points.
+    Normalize the detected quad before warping.
 
-    - Skips candidates closer than min_scan_px  (too close to carpet)
-    - Skips the winner if it is closer than min_offset_px after refinement
-    - Returns the refined mean offset, or None if nothing valid found.
+    For front/side we keep the raw image ordering and rotate the destination
+    canvas instead, so the warp matches the landscape orientation of top_down.
     """
-    if len(points) < 2:
-        return None
+    pts = order_points(table_quad.reshape(4, 2)).astype(np.float32)
+    top_len, right_len, bottom_len, left_len = quad_edge_lengths(pts)
 
-    offsets = np.array([np.dot(p - carpet_mid, normal) for p in points])
+    if view == "top_down":
+        # Top-down shots should stay as a landscape table in the canonical warp.
+        if (top_len + bottom_len) < (left_len + right_len):
+            left_mid_y = 0.5 * (pts[0, 1] + pts[3, 1])
+            right_mid_y = 0.5 * (pts[1, 1] + pts[2, 1])
+            pts = rotate_warp_order(pts, 1 if left_mid_y <= right_mid_y else 3)
 
-    # Only consider candidates beyond min_scan_px
-    valid_mask    = offsets >= min_scan_px
-    valid_offsets = offsets[valid_mask]
+    return pts
 
-    if len(valid_offsets) == 0:
-        return None
 
-    best_offset  = None
-    best_inliers = 0
+def warp_destination_for_view(view, width, height):
+    if view in ("front", "side"):
+        # Rotate perspective views into the same landscape/table-from-above
+        # orientation used by the top-down samples.
+        return np.array([
+            [0, height - 1],
+            [0, 0],
+            [width - 1, 0],
+            [width - 1, height - 1],
+        ], dtype=np.float32)
 
-    for _ in range(n_iter):
-        candidate = float(np.random.choice(valid_offsets))
-        inliers   = int(np.sum(np.abs(offsets - candidate) <= inlier_thresh_px))
-        if inliers > best_inliers:
-            best_inliers = inliers
-            best_offset  = candidate
+    return np.array([
+        [0, 0],
+        [width - 1, 0],
+        [width - 1, height - 1],
+        [0, height - 1],
+    ], dtype=np.float32)
 
-    if best_offset is None:
-        return None
 
-    # Refine: mean of all inliers around the winner
-    inlier_mask = np.abs(offsets - best_offset) <= inlier_thresh_px
-    best_offset = float(np.mean(offsets[inlier_mask]))
+def warp_table_view_consistent(image, table_quad, view, width=WARP_WIDTH, height=WARP_HEIGHT):
+    if table_quad is None or len(table_quad) != 4:
+        return np.zeros((height, width, 3), dtype=np.uint8), None
 
-    if best_offset < min_offset_px:
-        return None
+    src = order_points_for_warp(table_quad, view)
+    dst = warp_destination_for_view(view, width, height)
 
-    return best_offset
+    transform = cv2.getPerspectiveTransform(src, dst)
+    warped = cv2.warpPerspective(image, transform, (width, height))
+    return warped, src
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -194,7 +222,7 @@ BORDER_RATIO_LONG  = (TABLE_REAL["long"]["total"]  - TABLE_REAL["long"]["carpet"
 BORDER_RATIO_SHORT = (TABLE_REAL["short"]["total"] - TABLE_REAL["short"]["carpet"]) / (2 * TABLE_REAL["short"]["total"])
 # ≈ 0.139 and ≈ 0.245 respectively
 
-def estimate_border_px_per_edge(shape, approx_carpet):
+def estimate_border_px_per_edge(approx_carpet):
     return [
         np.linalg.norm(approx_carpet[(i + 1) % 4] - approx_carpet[i]) * (BORDER_RATIO_LONG if i % 2 == 0 else BORDER_RATIO_SHORT)
         for i in range(4)
@@ -204,11 +232,10 @@ def fit_line_from_hits_ransac(transition_pts, n_iter=500, inlier_thresh=4.0):
     pts = np.array(transition_pts, dtype=np.float64)
     n = len(pts)
     if n < 2:
-        return None, None # Return None for the mask too
+        return None
 
     best_line = None
     best_count = 0
-    best_mask = None
 
     for _ in range(n_iter):
         i, j = np.random.choice(n, 2, replace=False)
@@ -225,17 +252,15 @@ def fit_line_from_hits_ransac(transition_pts, n_iter=500, inlier_thresh=4.0):
 
         if inliers > best_count:
             best_count = inliers
-            best_mask = mask
             inlier_pts = pts[mask]
             mean = inlier_pts.mean(axis=0)
             _, _, vt = np.linalg.svd(inlier_pts - mean)
             best_line = (mean, vt[0])
 
     if best_count < 2:
-        return None, None
+        return None
         
-    # Return both the line and the points used to make it
-    return best_line, pts[best_mask]
+    return best_line
 
 def detect_table_edges(image, approx_carpet,
                        n_samples=20,
@@ -251,9 +276,8 @@ def detect_table_edges(image, approx_carpet,
     n            = len(pts)
     centroid     = pts.mean(axis=0)
 
-    border_px_per_edge = estimate_border_px_per_edge(image.shape[:2], approx_carpet)
+    border_px_per_edge = estimate_border_px_per_edge(approx_carpet)
     
-    #print("Estimated border pixels per edge:", border_px_per_edge)
     def outward_normal(p1, p2):
         edge     = p2 - p1
         length   = np.linalg.norm(edge)
@@ -291,7 +315,6 @@ def detect_table_edges(image, approx_carpet,
         p1         = pts[i]
         p2         = pts[(i + 1) % n]
         normal     = outward_normal(p1, p2)
-        carpet_mid = (p1 + p2) / 2
 
         border_est    = border_px_per_edge[i]
         edge_min_scan = int(min_scan_px) if min_scan_px is not None \
@@ -306,12 +329,7 @@ def detect_table_edges(image, approx_carpet,
             t      = j / max(n_samples - 1, 1)
             sample = p1 + t * (p2 - p1)
             hit    = None
-            predicted = border_px_per_edge[i]
 
-            inner_pt = sample + normal * predicted
-
-            #cv2.circle(image, tuple(sample.astype(int)), 2, (255, 0, 0), -1)      # blue = carpet edge
-            #cv2.circle(image, tuple(inner_pt.astype(int)), 2, (0, 0, 255), -1)   # red = predicted border
             for step in range(1, edge_max_scan + 1):
                 probe  = sample + normal * step
                 px, py = int(round(probe[0])), int(round(probe[1]))
@@ -326,19 +344,14 @@ def detect_table_edges(image, approx_carpet,
 
         debug_rays.append(edge_rays)
         
-        # ── Key change: free RANSAC line through hit points, no parallelism ──
-        # Inside detect_table_edges loop:
-        # Avoid leaking fitted lines between edges and keep this detector
-        # side-effect free for downstream ball segmentation.
+        # Fit one outer boundary line from the transition hits for this edge.
         line = None
         if len(transition_pts) >= 2:
-            # We pass p1 and p2 (the current carpet corners) to define the parallel direction
-            line, inliers = fit_line_with_fallback(
+            line = fit_line_with_fallback(
                 transition_pts, 
                 carpet_p1=p1, 
                 carpet_p2=p2, 
                 inlier_thresh=inlier_thresh_px,
-                #parallel_min_ratio=0.7 # Requires 70% of hits to align to carpet orientation
             )
             
         fitted_lines.append(line)
@@ -465,9 +478,7 @@ def contour_to_quad(contour):
 
 def detect_table(image, params):
     hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
-    view = params.get('view')
-    if view in (None, "unknown", "custom"):
-        view = classify_image_view(image)
+    view = resolve_view(image, params)
 
     lower_blue = np.array([90, 130,  50])
     upper_blue = np.array([125, 255, 255])
@@ -563,7 +574,7 @@ def detect_table(image, params):
 # View builders
 # ══════════════════════════════════════════════════════════════════════════════
 
-VIEW_NAMES = ["RESULT", "MASK", "EDGES", "SCAN DEBUG"]
+VIEW_NAMES = ["RESULT", "MASK", "EDGES", "SCAN DEBUG", "WARP"]
 
 
 def put_text(img, text, pos, scale=0.52, color=(255, 255, 255), thickness=1):
@@ -573,7 +584,8 @@ def put_text(img, text, pos, scale=0.52, color=(255, 255, 255), thickness=1):
 
 def build_views(image, params):
     table_quad, carpet_quad, mask, debug_data = detect_table(image, params)
-    method = params.get('method', 0)
+    view = resolve_view(image, params)
+    warped_table, warp_src = warp_table_view_consistent(image, table_quad, view)
 
     def draw_quads(img):
         if table_quad  is not None:
@@ -585,8 +597,7 @@ def build_views(image, params):
             f"min_scan_scale={params['min_scan_scale']/100:.2f}  "
             f"max_scan_scale={params['max_scan_scale']/100:.2f}  "
             f"samples={params['n_samples']}  "
-            f"inlier={params['inlier_thresh']}  "
-            f"min_off={params['min_offset']}")
+            f"inlier={params['inlier_thresh']}")
 
     # ── RESULT ─────────────────────────────────────────────────────────────────
     result = image.copy()
@@ -629,13 +640,18 @@ def build_views(image, params):
                 cv2.line(scan_dbg, (sx, sy), (hx, hy), col, 1)
                 cv2.circle(scan_dbg, (hx, hy), 3, (0, 255, 0), -1)
     put_text(scan_dbg, "VIEW: SCAN DEBUG (Ray)  |  coloured rays  green=transition hit", (10, 22))
-
+    put_text(scan_dbg, status, (10, 44), scale=0.42, color=(200, 200, 200))
     draw_quads(scan_dbg)
-    put_text(scan_dbg, status, (10, 44), scale=0.42, color=(200, 200, 200))
-    put_text(scan_dbg, "VIEW: SCAN DEBUG  |  coloured rays per edge  green=transition hit", (10, 22))
-    put_text(scan_dbg, status, (10, 44), scale=0.42, color=(200, 200, 200))
 
-    return result, mask_bgr, edges, scan_dbg
+    # ── WARP ───────────────────────────────────────────────────────────────────
+    warp_view = warped_table.copy()
+    put_text(warp_view, f"VIEW: WARP  |  canonical warp  |  classified={view}", (10, 22))
+    if warp_src is None:
+        put_text(warp_view, "No table quad available for warping", (10, 44), scale=0.48, color=(210, 210, 210))
+    else:
+        put_text(warp_view, "Ordered by view-aware rules from front / side / top_down", (10, 44), scale=0.42, color=(210, 210, 210))
+
+    return result, mask_bgr, edges, scan_dbg, warp_view
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -652,10 +668,6 @@ def create_controls():
         ("max_scan_scale", DEFAULTS['max_scan_scale'], 300),
         ("n_samples",      DEFAULTS['n_samples'],      1000),
         ("inlier_thresh",  DEFAULTS['inlier_thresh'],   30),
-        ("min_offset",     DEFAULTS['min_offset'],     100),
-        ("canny_low",      DEFAULTS['canny_low'],      300),
-        ("canny_high",     DEFAULTS['canny_high'],     300),
-        ("method",         DEFAULTS['method'],           1),  # 0=ray  1=canny
     ]
     for name, default, maxval in bars:
         cv2.createTrackbar(name, CTRL_WINDOW, default, maxval, lambda x: None)
@@ -663,10 +675,6 @@ def create_controls():
 
 def read_params():
     p = {name: cv2.getTrackbarPos(name, CTRL_WINDOW) for name in DEFAULTS}
-    #p['min_scan_scale'] = max(1,  p['min_scan_scale'])
-    #p['max_scan_scale'] = max(p['min_scan_scale'] + 10, p['max_scan_scale'])
-    #p['n_samples']      = max(2,  p['n_samples'])
-    #p['canny_high']     = max(p['canny_low'] + 1, p['canny_high'])
     return p
 
 
