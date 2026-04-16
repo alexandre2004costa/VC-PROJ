@@ -1,0 +1,677 @@
+import json
+import os
+
+import cv2
+import numpy as np
+
+from split_images_by_view import classify_image_path, extract_view_features
+from table import order_points
+
+
+DEFAULT_COCO_PATH = "new/_annotations.coco.json"
+DOT_CATEGORY_NAME = "Dot"
+DOT_POSITION_RATIO = 0.50
+
+MIN_DOT_POINTS = 8
+MAX_PARALLEL_ANGLE_DEG = 90.0
+DOT_FIT_REFINEMENT_ITERS = 3
+DOT_SIDE_UNIT_PATTERNS = (
+    (2, 1, 2, 1),
+    (1, 2, 1, 2),
+)
+SIDE_ASSIGN_OVERFLOW_PENALTY = 0.12
+SIDE_ASSIGN_REBALANCE_DELTA = 0.14
+DOT_FIT_SEGMENT_WEIGHT = 1.0
+DOT_FIT_SPACING_WEIGHT = 4.0
+DOT_FIT_COUNT_WEIGHT = 1.0
+
+
+def load_coco_annotations(coco_json_path):
+    with open(coco_json_path, "r", encoding="utf-8") as handle:
+        coco = json.load(handle)
+
+    categories = {cat["id"]: cat["name"] for cat in coco["categories"]}
+
+    images_by_key = {}
+    annotations_by_image = {}
+
+    for img in coco["images"]:
+        original_name = img.get("extra", {}).get("name", img["file_name"])
+        info = {
+            "id": img["id"],
+            "file_name": img["file_name"],
+            "original_name": original_name,
+            "width": img["width"],
+            "height": img["height"],
+        }
+
+        keys = {
+            img["file_name"].lower(),
+            os.path.splitext(img["file_name"])[0].lower(),
+            original_name.lower(),
+            os.path.splitext(original_name)[0].lower(),
+        }
+
+        stem = os.path.splitext(img["file_name"])[0]
+        if ".rf." in stem:
+            before_rf = stem.split(".rf.")[0]
+            keys.add(before_rf.lower())
+            keys.add(before_rf.replace("_png", "").lower())
+
+        original_stem = os.path.splitext(original_name)[0]
+        keys.add(original_stem.lower())
+
+        for key in keys:
+            images_by_key[key] = info
+
+        annotations_by_image[img["id"]] = []
+
+    for ann in coco["annotations"]:
+        image_id = ann["image_id"]
+        annotations_by_image.setdefault(image_id, []).append({
+            "id": ann["id"],
+            "category_id": ann["category_id"],
+            "category_name": categories[ann["category_id"]],
+            "bbox": [float(v) for v in ann["bbox"]],
+            "area": float(ann["area"]),
+        })
+
+    return images_by_key, annotations_by_image, categories
+
+
+def find_image_info(image_path, images_by_key):
+    basename = os.path.basename(image_path).lower()
+    stem = os.path.splitext(basename)[0]
+
+    candidates = [basename, stem]
+    if ".rf." in stem:
+        before_rf = stem.split(".rf.")[0]
+        candidates.append(before_rf)
+        candidates.append(before_rf.replace("_png", ""))
+    else:
+        candidates.append(stem.split("_")[0])
+
+    for key in candidates:
+        info = images_by_key.get(key)
+        if info is not None:
+            return info
+    return None
+
+
+def get_dot_centers_for_image(image_path, images_by_key, annotations_by_image):
+    info = find_image_info(image_path, images_by_key)
+    if info is None:
+        return None, None
+
+    dot_centers = []
+    for ann in annotations_by_image.get(info["id"], []):
+        if ann["category_name"] != DOT_CATEGORY_NAME:
+            continue
+        x, y, w, h = ann["bbox"]
+        dot_centers.append([x + 0.5 * w, y + 0.5 * h])
+
+    if not dot_centers:
+        return info, None
+    return info, np.array(dot_centers, dtype=np.float32)
+
+
+def point_to_segment_distance(point, seg_p1, seg_p2):
+    seg = seg_p2 - seg_p1
+    seg_len_sq = float(np.dot(seg, seg))
+    if seg_len_sq <= 1e-8:
+        return float(np.linalg.norm(point - seg_p1))
+
+    t = float(np.dot(point - seg_p1, seg) / seg_len_sq)
+    t = max(0.0, min(1.0, t))
+    closest = seg_p1 + t * seg
+    return float(np.linalg.norm(point - closest))
+
+
+def fit_line_from_points(points, fallback_p1, fallback_p2):
+    if len(points) >= 2:
+        vx, vy, x0, y0 = cv2.fitLine(
+            np.array(points, dtype=np.float32),
+            cv2.DIST_L2,
+            0,
+            0.01,
+            0.01,
+        )
+        anchor = np.array([x0[0], y0[0]], dtype=np.float64)
+        direction = np.array([vx[0], vy[0]], dtype=np.float64)
+        direction /= max(np.linalg.norm(direction), 1e-8)
+        return anchor, direction
+
+    direction = (fallback_p2 - fallback_p1).astype(np.float64)
+    norm = np.linalg.norm(direction)
+    if norm < 1e-8:
+        return None
+    direction /= norm
+    return fallback_p1.astype(np.float64), direction
+
+
+def fit_quad_from_grouped_points(grouped_points, guide_quad):
+    lines = []
+    for i in range(4):
+        p1 = guide_quad[i]
+        p2 = guide_quad[(i + 1) % 4]
+        line = fit_line_from_points(grouped_points[i], p1, p2)
+        if line is None:
+            return None
+        lines.append(line)
+
+    corners = []
+    for i in range(4):
+        p1, d1 = lines[i]
+        p2, d2 = lines[(i + 1) % 4]
+        pt = intersect_lines(p1, d1, p2, d2)
+        if pt is None:
+            return None
+        corners.append(pt)
+
+    return order_points(np.array(corners, dtype=np.float32)).astype(np.float64)
+
+
+def scaled_side_targets(n_points, side_units):
+    unit_sum = float(sum(side_units))
+    raw_counts = [n_points * units / unit_sum for units in side_units]
+    counts = [int(np.floor(value)) for value in raw_counts]
+    remaining = int(n_points - sum(counts))
+    order = np.argsort([-(value - np.floor(value)) for value in raw_counts])
+    for idx in order[:remaining]:
+        counts[int(idx)] += 1
+    return counts
+
+
+def rebalance_ambiguous_assignments(costs, assignments, target_counts, max_delta):
+    assignments = list(assignments)
+
+    while True:
+        current_counts = [assignments.count(side_idx) for side_idx in range(4)]
+        overfull = [idx for idx in range(4) if current_counts[idx] > target_counts[idx]]
+        underfull = [idx for idx in range(4) if current_counts[idx] < target_counts[idx]]
+        if not overfull or not underfull:
+            break
+
+        best_move = None
+        best_delta = max_delta
+        for point_idx, current_side in enumerate(assignments):
+            if current_side not in overfull:
+                continue
+            current_cost = costs[point_idx][current_side]
+            for target_side in underfull:
+                delta = costs[point_idx][target_side] - current_cost
+                if delta <= best_delta:
+                    best_delta = delta
+                    best_move = (point_idx, target_side)
+
+        if best_move is None:
+            break
+
+        point_idx, target_side = best_move
+        assignments[point_idx] = target_side
+
+    return assignments
+
+
+def assign_points_to_quad_sides(
+    points,
+    guide_quad,
+    side_units=None,
+    overflow_penalty=SIDE_ASSIGN_OVERFLOW_PENALTY,
+    max_rebalance_delta=SIDE_ASSIGN_REBALANCE_DELTA,
+    return_assignments=False,
+):
+    unit_rect = np.array([
+        [0.0, 0.0],
+        [1.0, 0.0],
+        [1.0, 1.0],
+        [0.0, 1.0],
+    ], dtype=np.float32)
+
+    guide = order_points(np.array(guide_quad, dtype=np.float32).reshape(4, 2))
+    homography = cv2.getPerspectiveTransform(guide, unit_rect)
+    warped = cv2.perspectiveTransform(
+        np.array(points, dtype=np.float32).reshape(1, -1, 2),
+        homography,
+    )[0]
+
+    if side_units is None:
+        side_units = (1, 1, 1, 1)
+    target_counts = scaled_side_targets(len(points), side_units)
+
+    costs = []
+    confidence_order = []
+    for point_idx, uv in enumerate(warped.astype(np.float64)):
+        u, v = uv
+        side_dists = [
+            abs(v),
+            abs(1.0 - u),
+            abs(1.0 - v),
+            abs(u),
+        ]
+        costs.append(side_dists)
+        best = np.argsort(side_dists)
+        confidence_order.append((side_dists[best[1]] - side_dists[best[0]], point_idx))
+
+    confidence_order.sort(reverse=True)
+    counts = [0, 0, 0, 0]
+    assignments = [None] * len(points)
+    for _, point_idx in confidence_order:
+        adjusted = list(costs[point_idx])
+        for side_idx in range(4):
+            overflow = max(0, counts[side_idx] + 1 - target_counts[side_idx])
+            adjusted[side_idx] += overflow_penalty * overflow
+        chosen = int(np.argmin(adjusted))
+        assignments[point_idx] = chosen
+        counts[chosen] += 1
+
+    assignments = rebalance_ambiguous_assignments(
+        costs,
+        assignments,
+        target_counts,
+        max_rebalance_delta,
+    )
+
+    grouped = [[] for _ in range(4)]
+    for point, side_idx in zip(np.array(points, dtype=np.float64), assignments):
+        grouped[int(side_idx)].append(point)
+
+    if return_assignments:
+        return grouped, [int(side_idx) for side_idx in assignments]
+    return grouped
+
+
+def intersect_lines(p1, d1, p2, d2):
+    cross = d1[0] * d2[1] - d1[1] * d2[0]
+    if abs(cross) < 1e-10:
+        return None
+    diff = p2 - p1
+    t = (diff[0] * d2[1] - diff[1] * d2[0]) / cross
+    return p1 + t * d1
+
+
+def score_dot_quad_candidate(quad, dot_points, grouped_points, side_units):
+    _, edges = quad_edge_geometry(quad)
+    if edges is None:
+        return float("inf")
+
+    total_points = sum(len(points) for points in grouped_points)
+    if total_points == 0:
+        return float("inf")
+
+    target_counts = scaled_side_targets(total_points, side_units)
+    all_point_errors = []
+    spacing_errors = []
+    count_errors = []
+
+    for point in np.array(dot_points, dtype=np.float64):
+        all_point_errors.append(min(
+            point_to_segment_distance(point, edge["p1"], edge["p2"])
+            for edge in edges
+        ))
+
+    for edge_idx, (edge, points) in enumerate(zip(edges, grouped_points)):
+        pts = np.array(points, dtype=np.float64)
+        count_errors.append(abs(len(points) - target_counts[edge_idx]))
+
+        if len(pts) == 0:
+            spacing_errors.append(1.0)
+            continue
+
+        projections = np.sort((pts - edge["p1"]) @ edge["direction"])
+        if len(projections) >= 3:
+            gaps = np.diff(projections)
+            gaps = gaps[gaps > 1e-6]
+            if len(gaps) >= 2:
+                spacing_errors.append(float(np.std(gaps) / max(np.mean(gaps), 1e-6)))
+                continue
+
+        spacing_errors.append(0.0)
+
+    return (
+        DOT_FIT_SEGMENT_WEIGHT * float(np.mean(all_point_errors))
+        + DOT_FIT_SPACING_WEIGHT * float(np.mean(spacing_errors))
+        + DOT_FIT_COUNT_WEIGHT * float(np.mean(count_errors))
+    )
+
+
+def fit_dot_quad_for_side_units(dot_points, initial_guide, side_units):
+    guide = np.array(initial_guide, dtype=np.float64)
+    grouped, assignments = assign_points_to_quad_sides(
+        dot_points,
+        guide,
+        side_units=side_units,
+        return_assignments=True,
+    )
+
+    best_quad = None
+    best_grouped = grouped
+    best_score = float("inf")
+
+    for _ in range(DOT_FIT_REFINEMENT_ITERS):
+        refined_quad = fit_quad_from_grouped_points(grouped, guide)
+        if refined_quad is None:
+            break
+
+        candidate_score = score_dot_quad_candidate(refined_quad, dot_points, grouped, side_units)
+        if candidate_score < best_score:
+            best_quad = refined_quad
+            best_grouped = [list(points) for points in grouped]
+            best_score = candidate_score
+
+        guide = refined_quad
+        regrouped, new_assignments = assign_points_to_quad_sides(
+            dot_points,
+            guide,
+            side_units=side_units,
+            return_assignments=True,
+        )
+        if new_assignments == assignments:
+            break
+
+        grouped = regrouped
+        assignments = new_assignments
+
+    return best_quad, best_grouped, best_score
+
+
+def fit_dot_quad(dot_centers, view="unknown", view_features=None):
+    pts = np.array(dot_centers, dtype=np.float32)
+    if len(pts) < MIN_DOT_POINTS:
+        return None, None
+
+    hull = cv2.convexHull(pts.reshape(-1, 1, 2))
+    peri = cv2.arcLength(hull, True)
+    approx = cv2.approxPolyDP(hull, 0.04 * peri, True)
+
+    if len(approx) == 4:
+        guide = approx.reshape(4, 2)
+    else:
+        rect = cv2.minAreaRect(hull)
+        guide = cv2.boxPoints(rect)
+
+    guide = order_points(guide).astype(np.float64)
+    best_quad = None
+    best_grouped = None
+    best_score = float("inf")
+
+    for side_units in DOT_SIDE_UNIT_PATTERNS:
+        candidate_quad, candidate_groups, candidate_score = fit_dot_quad_for_side_units(
+            pts,
+            guide,
+            side_units,
+        )
+        if candidate_groups is not None and best_grouped is None:
+            best_grouped = candidate_groups
+        if candidate_quad is None:
+            continue
+        if candidate_score < best_score:
+            best_quad = candidate_quad
+            best_grouped = candidate_groups
+            best_score = candidate_score
+
+    if best_quad is None:
+        return None, best_grouped
+
+    quad = best_quad.astype(np.int32).reshape(-1, 1, 2)
+    return quad, best_grouped
+
+
+def build_reference_quads_from_dot_quad(dot_quad, table_real, dot_position_ratio=DOT_POSITION_RATIO):
+    carpet_long = float(table_real["long"]["carpet"])
+    carpet_short = float(table_real["short"]["carpet"])
+    table_long = float(table_real["long"]["total"])
+    table_short = float(table_real["short"]["total"])
+
+    dot_long = carpet_long + dot_position_ratio * (table_long - carpet_long)
+    dot_short = carpet_short + dot_position_ratio * (table_short - carpet_short)
+
+    dot_rect = np.array([
+        [0.0, 0.0],
+        [dot_long, 0.0],
+        [dot_long, dot_short],
+        [0.0, dot_short],
+    ], dtype=np.float32)
+
+    carpet_margin_x = 0.5 * (dot_long - carpet_long)
+    carpet_margin_y = 0.5 * (dot_short - carpet_short)
+    carpet_rect = np.array([
+        [carpet_margin_x, carpet_margin_y],
+        [carpet_margin_x + carpet_long, carpet_margin_y],
+        [carpet_margin_x + carpet_long, carpet_margin_y + carpet_short],
+        [carpet_margin_x, carpet_margin_y + carpet_short],
+    ], dtype=np.float32)
+
+    table_margin_x = 0.5 * (table_long - dot_long)
+    table_margin_y = 0.5 * (table_short - dot_short)
+    table_rect = np.array([
+        [-table_margin_x, -table_margin_y],
+        [dot_long + table_margin_x, -table_margin_y],
+        [dot_long + table_margin_x, dot_short + table_margin_y],
+        [-table_margin_x, dot_short + table_margin_y],
+    ], dtype=np.float32)
+
+    dot_quad_pts = order_points(dot_quad.reshape(4, 2)).astype(np.float32)
+    homography = cv2.getPerspectiveTransform(dot_rect, dot_quad_pts)
+
+    carpet_quad = cv2.perspectiveTransform(carpet_rect.reshape(1, -1, 2), homography)[0]
+    table_quad = cv2.perspectiveTransform(table_rect.reshape(1, -1, 2), homography)[0]
+
+    carpet_quad = order_points(carpet_quad).astype(np.int32).reshape(-1, 1, 2)
+    table_quad = order_points(table_quad).astype(np.int32).reshape(-1, 1, 2)
+    return carpet_quad, table_quad
+
+
+def quad_edge_directions(quad):
+    if quad is None:
+        return None
+
+    pts = order_points(np.array(quad, dtype=np.float32).reshape(4, 2))
+    directions = []
+    for i in range(4):
+        edge = pts[(i + 1) % 4] - pts[i]
+        length = float(np.linalg.norm(edge))
+        if length < 1e-8:
+            return None
+        directions.append(edge / length)
+    return directions
+
+
+def quad_edge_geometry(quad):
+    if quad is None:
+        return None, None
+
+    pts = order_points(np.array(quad, dtype=np.float32).reshape(4, 2)).astype(np.float64)
+    centroid = pts.mean(axis=0)
+    edges = []
+
+    for i in range(4):
+        p1 = pts[i]
+        p2 = pts[(i + 1) % 4]
+        edge = p2 - p1
+        length = float(np.linalg.norm(edge))
+        if length < 1e-8:
+            return pts, None
+
+        direction = edge / length
+        normal = np.array([-direction[1], direction[0]], dtype=np.float64)
+        mid = 0.5 * (p1 + p2)
+        if np.dot(normal, mid - centroid) < 0:
+            normal = -normal
+
+        edges.append({
+            "p1": p1,
+            "p2": p2,
+            "direction": direction,
+            "normal": normal,
+            "length": length,
+        })
+
+    return pts, edges
+
+
+def dot_side_scales(dot_quad, dot_groups):
+    _, dot_edges = quad_edge_geometry(dot_quad)
+    if dot_edges is None:
+        return None
+
+    scales = []
+    for edge, points in zip(dot_edges, dot_groups):
+        pts = np.array(points, dtype=np.float64)
+        if len(pts) >= 2:
+            projections = np.sort((pts - edge["p1"]) @ edge["direction"])
+            diffs = np.diff(projections)
+            diffs = diffs[diffs > 1e-6]
+            if len(diffs) > 0:
+                scales.append(float(np.median(diffs)))
+                continue
+
+        scales.append(float(edge["length"] / max(len(points) + 1, 1)))
+
+    return [max(scale, 1.0) for scale in scales]
+
+
+def quad_quality(pred_quad, gt_quad, expected_relation, reference_scales=None):
+    pred_pts, pred_edges = quad_edge_geometry(pred_quad)
+    gt_pts, gt_edges = quad_edge_geometry(gt_quad)
+
+    if pred_edges is None or gt_edges is None:
+        return {
+            "mean_angle_deg": float("inf"),
+            "mean_distance_px": float("inf"),
+            "mean_violation_px": float("inf"),
+            "edge_angles_deg": [180.0, 180.0, 180.0, 180.0],
+            "edge_distances_px": [float("inf"), float("inf"), float("inf"), float("inf")],
+            "edge_violation_px": [float("inf"), float("inf"), float("inf"), float("inf")],
+            "edge_parallel_scores": [0.0, 0.0, 0.0, 0.0],
+            "edge_distance_scores": [0.0, 0.0, 0.0, 0.0],
+            "edge_relation_scores": [0.0, 0.0, 0.0, 0.0],
+            "score": 0.0,
+        }
+
+    edge_parallel_scores = []
+    edge_distance_scores = []
+    edge_relation_scores = []
+    edge_angles_deg = []
+    edge_distances_px = []
+    edge_violation_px = []
+
+    for edge_idx, (pred_edge, gt_edge) in enumerate(zip(pred_edges, gt_edges)):
+        pred_dir = pred_edge["direction"]
+        gt_dir = gt_edge["direction"]
+        parallel_cos = float(np.clip(abs(np.dot(pred_dir, gt_dir)), 0.0, 1.0))
+        angle_deg = float(np.degrees(np.arccos(parallel_cos)))
+        parallel_score = max(0.0, 1.0 - angle_deg / MAX_PARALLEL_ANGLE_DEG)
+
+        d1 = float(np.dot(pred_edge["p1"] - gt_edge["p1"], gt_edge["normal"]))
+        d2 = float(np.dot(pred_edge["p2"] - gt_edge["p1"], gt_edge["normal"]))
+        max_abs_distance = max(abs(d1), abs(d2))
+
+        if expected_relation == "inside":
+            violation = max(max(0.0, d1), max(0.0, d2))
+        elif expected_relation == "outside":
+            violation = max(max(0.0, -d1), max(0.0, -d2))
+        else:
+            violation = 0.0
+
+        ref_scale = gt_edge["length"]
+        if reference_scales is not None and edge_idx < len(reference_scales):
+            ref_scale = max(float(reference_scales[edge_idx]), 1.0)
+
+        distance_score = ref_scale / (ref_scale + max_abs_distance)
+        base_relation_score = ref_scale / (ref_scale + violation)
+        relation_score = base_relation_score * base_relation_score
+
+        edge_parallel_scores.append(parallel_score)
+        edge_distance_scores.append(distance_score)
+        edge_relation_scores.append(relation_score)
+        edge_angles_deg.append(angle_deg)
+        edge_distances_px.append(max_abs_distance)
+        edge_violation_px.append(violation)
+
+    edge_scores = [
+        parallel * relation
+        for parallel, relation in zip(
+            edge_parallel_scores,
+            edge_relation_scores,
+        )
+    ]
+    score = float(np.mean(edge_scores))
+    mean_angle_deg = float(np.mean(edge_angles_deg))
+    mean_distance_px = float(np.mean(edge_distances_px))
+    mean_violation_px = float(np.mean(edge_violation_px))
+    return {
+        "mean_angle_deg": mean_angle_deg,
+        "mean_distance_px": mean_distance_px,
+        "mean_violation_px": mean_violation_px,
+        "edge_angles_deg": edge_angles_deg,
+        "edge_distances_px": edge_distances_px,
+        "edge_violation_px": edge_violation_px,
+        "edge_parallel_scores": edge_parallel_scores,
+        "edge_distance_scores": edge_distance_scores,
+        "edge_relation_scores": edge_relation_scores,
+        "score": score,
+    }
+
+
+def score_detected_quads(
+    image_path,
+    pred_carpet,
+    pred_table,
+    images_by_key,
+    annotations_by_image,
+):
+    info, dot_centers = get_dot_centers_for_image(image_path, images_by_key, annotations_by_image)
+    if info is None:
+        raise ValueError("Image not found in COCO annotations")
+    if dot_centers is None or len(dot_centers) < MIN_DOT_POINTS:
+        raise ValueError(f"Not enough dot annotations ({0 if dot_centers is None else len(dot_centers)})")
+
+    try:
+        dot_view = classify_image_path(image_path)
+        dot_view_features = extract_view_features(image_path)
+    except Exception:
+        dot_view = "unknown"
+        dot_view_features = None
+
+    dot_quad, dot_groups = fit_dot_quad(dot_centers, view=dot_view, view_features=dot_view_features)
+    if dot_quad is None:
+        raise ValueError("Failed to fit a quadrilateral from dot annotations")
+
+    reference_scales = dot_side_scales(dot_quad, dot_groups)
+
+    carpet_metrics = quad_quality(
+        pred_carpet,
+        dot_quad,
+        expected_relation="inside",
+        reference_scales=reference_scales,
+    )
+    table_metrics = quad_quality(
+        pred_table,
+        dot_quad,
+        expected_relation="outside",
+        reference_scales=reference_scales,
+    )
+    overall_score = 0.5 * (carpet_metrics["score"] + table_metrics["score"])
+
+    return {
+        "image": os.path.basename(image_path),
+        "dot_count": len(dot_centers),
+        "dot_centers": dot_centers,
+        "dot_groups": dot_groups,
+        "dot_view": dot_view,
+        "dot_quad": dot_quad,
+        "pred_carpet": pred_carpet,
+        "pred_table": pred_table,
+        "carpet_score": carpet_metrics["score"],
+        "table_score": table_metrics["score"],
+        "overall_score": overall_score,
+        "carpet_mean_angle_deg": carpet_metrics["mean_angle_deg"],
+        "carpet_mean_distance_px": carpet_metrics["mean_distance_px"],
+        "carpet_mean_violation_px": carpet_metrics["mean_violation_px"],
+        "table_mean_angle_deg": table_metrics["mean_angle_deg"],
+        "table_mean_distance_px": table_metrics["mean_distance_px"],
+        "table_mean_violation_px": table_metrics["mean_violation_px"],
+        "carpet_metrics": carpet_metrics,
+        "table_metrics": table_metrics,
+    }

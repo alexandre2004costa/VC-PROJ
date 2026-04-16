@@ -31,6 +31,11 @@ import cv2
 import numpy as np
 from table import estimate_table_quad_by_view, order_points
 from split_images_by_view import build_felt_mask, classify_image_view
+from table_eval_core import (
+    DEFAULT_COCO_PATH as TABLE_EVAL_COCO_PATH,
+    load_coco_annotations,
+    score_detected_quads,
+)
 
 # ── tuneable defaults ──────────────────────────────────────────────────────────
 DEFAULTS = dict(
@@ -980,13 +985,57 @@ def put_text(img, text, pos, scale=0.52, color=(255, 255, 255), thickness=1):
     cv2.putText(img, text, pos, cv2.FONT_HERSHEY_SIMPLEX, scale, color,     thickness)
 
 
-def build_views(image, params):
+def print_table_eval_score(image_path, score_info):
+    basename = os.path.basename(image_path)
+    if score_info is None:
+        print(f"[table-eval] {basename}: unavailable")
+        return
+    if "error" in score_info:
+        print(f"[table-eval] {basename}: {score_info['error']}")
+        return
+
+    print(
+        f"[table-eval] {basename}  "
+        f"dots={score_info['dot_count']}  "
+        f"carpet={score_info['carpet_score']:.3f} "
+        f"(ang {score_info['carpet_mean_angle_deg']:.2f} deg  "
+        f"viol {score_info['carpet_mean_violation_px']:.1f}px)  "
+        f"table={score_info['table_score']:.3f} "
+        f"(ang {score_info['table_mean_angle_deg']:.2f} deg  "
+        f"viol {score_info['table_mean_violation_px']:.1f}px)  "
+        f"overall={score_info['overall_score']:.3f}"
+    )
+
+
+def build_views(image, params, image_path=None, eval_context=None):
     table_quad, carpet_quad, mask, debug_data, scan_quad = detect_table(image, params)
     view = resolve_view(image, params)
-    warped_table, warp_src = warp_table_view_consistent(image, table_quad, view)
+    display_table_quad = scan_quad if scan_quad is not None else table_quad
+    warped_table, warp_src = warp_table_view_consistent(image, display_table_quad, view)
+    score_info = None
 
-    def draw_quads(img, table_quad_override=None):
-        table_to_draw = table_quad if table_quad_override is None else table_quad_override
+    if eval_context is not None and image_path is not None:
+        try:
+            score_info = score_detected_quads(
+                image_path=image_path,
+                pred_carpet=carpet_quad,
+                pred_table=table_quad,
+                images_by_key=eval_context["images_by_key"],
+                annotations_by_image=eval_context["annotations_by_image"],
+            )
+        except Exception as exc:
+            score_info = {"error": str(exc)}
+
+    dot_quad = None
+    dot_centers = None
+    if score_info is not None and "error" not in score_info:
+        dot_quad = score_info.get("dot_quad")
+        dot_centers = score_info.get("dot_centers")
+
+    def draw_quads(img, table_quad_override=None, include_dot_quad=False):
+        table_to_draw = display_table_quad if table_quad_override is None else table_quad_override
+        if include_dot_quad and dot_quad is not None:
+            cv2.polylines(img, [dot_quad], True, (255, 255, 255), 2)
         if table_to_draw is not None:
             cv2.polylines(img, [table_to_draw],  True, (255,   0,   0), 2)
         if carpet_quad is not None:
@@ -1012,8 +1061,13 @@ def build_views(image, params):
 
     # ── RESULT ─────────────────────────────────────────────────────────────────
     result = image.copy()
-    draw_quads(result)
-    put_text(result, "VIEW: RESULT  |  Blue=table quad   Yellow=carpet quad", (10, 22))
+    draw_quads(result, include_dot_quad=True)
+    if dot_centers is not None:
+        for point in dot_centers:
+            px, py = int(round(point[0])), int(round(point[1]))
+            cv2.circle(result, (px, py), 7, (255, 0, 255), 2)
+            cv2.circle(result, (px, py), 2, (255, 255, 255), -1)
+    put_text(result, "VIEW: RESULT  |  Magenta=dots  White=dots quad  Blue=table quad  Yellow=carpet quad", (10, 22))
     put_text(result, status, (10, 44), scale=0.42, color=(200, 200, 200))
     put_text(result, "V=view  N/P=img  S=save  Q=quit  |  tune via trackbar window", (10, 64), scale=0.42)
 
@@ -1029,9 +1083,9 @@ def build_views(image, params):
         ov = edges.copy()
         cv2.fillPoly(ov, [carpet_quad], (180, 120, 40))
         cv2.addWeighted(ov, 0.25, edges, 0.75, 0, edges)
-    if table_quad is not None:
+    if display_table_quad is not None:
         ov2 = edges.copy()
-        cv2.fillPoly(ov2, [table_quad], (40, 40, 200))
+        cv2.fillPoly(ov2, [display_table_quad], (40, 40, 200))
         cv2.addWeighted(ov2, 0.15, edges, 0.85, 0, edges)
     draw_quads(edges)
     put_text(edges, "VIEW: EDGES  |  carpet=brown fill  table=blue fill", (10, 22))
@@ -1083,7 +1137,7 @@ def build_views(image, params):
     put_text(scan_dbg, "VIEW: SCAN DEBUG  |  rays=edge colors  green dots=transition hit", (10, 22))
     put_text(scan_dbg, "scan min=green  scan max=red", (10, 44), scale=0.42, color=(220, 220, 220))
     put_text(scan_dbg, status, (10, 66), scale=0.42, color=(200, 200, 200))
-    draw_quads(scan_dbg, table_quad_override=scan_quad)
+    draw_quads(scan_dbg)
 
     # ── WARP ───────────────────────────────────────────────────────────────────
     warp_view = warped_table.copy()
@@ -1093,7 +1147,7 @@ def build_views(image, params):
     else:
         put_text(warp_view, "Ordered by view-aware rules from front / side / top_down", (10, 44), scale=0.42, color=(210, 210, 210))
 
-    return result, mask_bgr, edges, scan_dbg, warp_view
+    return (result, mask_bgr, edges, scan_dbg, warp_view), score_info
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -1165,6 +1219,20 @@ def main():
     print("Tune all parameters live in the 'controls' window.")
     print("Keys: V=cycle view  N/P=next/prev  S=save  Q=quit")
 
+    eval_context = None
+    if os.path.isfile(TABLE_EVAL_COCO_PATH):
+        try:
+            images_by_key, annotations_by_image, _ = load_coco_annotations(TABLE_EVAL_COCO_PATH)
+            eval_context = {
+                "images_by_key": images_by_key,
+                "annotations_by_image": annotations_by_image,
+            }
+            print(f"Loaded table-eval dots from {TABLE_EVAL_COCO_PATH}")
+        except Exception as exc:
+            print(f"[table-eval] Failed to load {TABLE_EVAL_COCO_PATH}: {exc}")
+    else:
+        print(f"[table-eval] COCO file not found: {TABLE_EVAL_COCO_PATH}")
+
     cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
     cv2.resizeWindow(WINDOW, 1280, 720)
     create_controls()
@@ -1174,14 +1242,23 @@ def main():
     views       = None
     last_params = None
     image       = cv2.imread(image_paths[0])
+    pending_score_print = True
 
     while True:
         params = read_params()
 
         # Rebuild whenever params change (trackbar moved) or image changed
         if params != last_params:
-            views       = build_views(image, params)
+            views, score_info = build_views(
+                image,
+                params,
+                image_path=image_paths[img_idx],
+                eval_context=eval_context,
+            )
             last_params = params.copy()
+            if pending_score_print:
+                print_table_eval_score(image_paths[img_idx], score_info)
+                pending_score_print = False
 
         display = views[view_idx]
         title   = (f"[{img_idx+1}/{len(image_paths)}] "
@@ -1201,12 +1278,14 @@ def main():
             img_idx     = (img_idx + 1) % len(image_paths)
             image       = cv2.imread(image_paths[img_idx])
             last_params = None
+            pending_score_print = True
             print(f"[{img_idx+1}/{len(image_paths)}] {os.path.basename(image_paths[img_idx])}")
 
         elif key in (ord('p'), 81):
             img_idx     = (img_idx - 1) % len(image_paths)
             image       = cv2.imread(image_paths[img_idx])
             last_params = None
+            pending_score_print = True
             print(f"[{img_idx+1}/{len(image_paths)}] {os.path.basename(image_paths[img_idx])}")
 
         elif key == ord('s'):
