@@ -1,3 +1,4 @@
+import itertools
 import json
 import os
 
@@ -24,6 +25,11 @@ SIDE_ASSIGN_REBALANCE_DELTA = 0.14
 DOT_FIT_SEGMENT_WEIGHT = 1.0
 DOT_FIT_SPACING_WEIGHT = 4.0
 DOT_FIT_COUNT_WEIGHT = 1.0
+DOT_LINE_FIT_INLIER_PX = 10.0
+DOT_LINE_FIT_MIN_GROUP_SIZE = 2
+DOT_LINE_FIT_REFINE_ITERS = 3
+DOT_LINE_FIT_COUNT_WEIGHT = 2.0
+DOT_QUAD_MIN_AREA_PX = 1000.0
 
 
 def load_coco_annotations(coco_json_path):
@@ -171,6 +177,29 @@ def fit_quad_from_grouped_points(grouped_points, guide_quad):
     return order_points(np.array(corners, dtype=np.float32)).astype(np.float64)
 
 
+def fit_line_through_points(points):
+    pts = np.array(points, dtype=np.float64)
+    if len(pts) < 2:
+        return None
+    return fit_line_from_points(pts, pts[0], pts[-1])
+
+
+def line_from_point_pair(point_a, point_b):
+    point_a = np.array(point_a, dtype=np.float64)
+    point_b = np.array(point_b, dtype=np.float64)
+    direction = point_b - point_a
+    norm = np.linalg.norm(direction)
+    if norm < 1e-8:
+        return None
+    return point_a, direction / norm
+
+
+def point_line_distance(point, line):
+    anchor, direction = line
+    normal = np.array([-direction[1], direction[0]], dtype=np.float64)
+    return float(abs(np.dot(np.array(point, dtype=np.float64) - anchor, normal)))
+
+
 def scaled_side_targets(n_points, side_units):
     unit_sum = float(sum(side_units))
     raw_counts = [n_points * units / unit_sum for units in side_units]
@@ -180,6 +209,22 @@ def scaled_side_targets(n_points, side_units):
     for idx in order[:remaining]:
         counts[int(idx)] += 1
     return counts
+
+
+def dot_side_count_penalty(counts):
+    total = float(sum(counts))
+    if total <= 0.0:
+        return float("inf")
+
+    best_penalty = float("inf")
+    for side_units in DOT_SIDE_UNIT_PATTERNS:
+        target_counts = [total * units / sum(side_units) for units in side_units]
+        penalty = sum(abs(count - target) for count, target in zip(counts, target_counts))
+        penalty += 0.5 * abs(counts[0] - counts[2])
+        penalty += 0.5 * abs(counts[1] - counts[3])
+        best_penalty = min(best_penalty, penalty)
+
+    return best_penalty
 
 
 def rebalance_ambiguous_assignments(costs, assignments, target_counts, max_delta):
@@ -290,6 +335,47 @@ def intersect_lines(p1, d1, p2, d2):
     return p1 + t * d1
 
 
+def is_convex_ordered_quad(quad):
+    pts = np.array(quad, dtype=np.float64).reshape(4, 2)
+    signs = []
+    for i in range(4):
+        p1 = pts[i]
+        p2 = pts[(i + 1) % 4]
+        p3 = pts[(i + 2) % 4]
+        cross = (p2[0] - p1[0]) * (p3[1] - p2[1]) - (p2[1] - p1[1]) * (p3[0] - p2[0])
+        signs.append(cross)
+
+    return all(value > 1e-6 for value in signs) or all(value < -1e-6 for value in signs)
+
+
+def assign_points_to_ordered_quad_edges(points, quad):
+    quad_pts = order_points(np.array(quad, dtype=np.float32).reshape(4, 2)).astype(np.float64)
+    grouped = [[] for _ in range(4)]
+    edge_errors = []
+
+    for point in np.array(points, dtype=np.float64):
+        distances = [
+            point_to_segment_distance(point, quad_pts[i], quad_pts[(i + 1) % 4])
+            for i in range(4)
+        ]
+        edge_idx = int(np.argmin(distances))
+        grouped[edge_idx].append(point)
+        edge_errors.append(float(distances[edge_idx]))
+
+    mean_error = float(np.mean(edge_errors)) if edge_errors else float("inf")
+    max_error = float(np.max(edge_errors)) if edge_errors else float("inf")
+    return quad_pts, grouped, mean_error, max_error
+
+
+def score_dot_quad_geometry(dot_points, quad):
+    if quad is None:
+        return float("inf"), None
+
+    quad_pts, grouped, mean_error, _ = assign_points_to_ordered_quad_edges(dot_points, quad)
+    score = mean_error + DOT_LINE_FIT_COUNT_WEIGHT * dot_side_count_penalty([len(points) for points in grouped])
+    return score, (quad_pts, grouped)
+
+
 def score_dot_quad_candidate(quad, dot_points, grouped_points, side_units):
     _, edges = quad_edge_geometry(quad)
     if edges is None:
@@ -375,6 +461,139 @@ def fit_dot_quad_for_side_units(dot_points, initial_guide, side_units):
     return best_quad, best_grouped, best_score
 
 
+def fit_best_ransac_dot_line(points, inlier_threshold=DOT_LINE_FIT_INLIER_PX):
+    pts = [np.array(point, dtype=np.float64) for point in points]
+    best_line = None
+    best_inliers = None
+    best_support = None
+
+    for idx_a, idx_b in itertools.combinations(range(len(pts)), 2):
+        candidate_line = line_from_point_pair(pts[idx_a], pts[idx_b])
+        if candidate_line is None:
+            continue
+
+        candidate_dists = np.array([point_line_distance(point, candidate_line) for point in pts], dtype=np.float64)
+        inliers = np.flatnonzero(candidate_dists <= inlier_threshold)
+        if len(inliers) < DOT_LINE_FIT_MIN_GROUP_SIZE:
+            continue
+
+        refined_line = fit_line_through_points([pts[index] for index in inliers])
+        if refined_line is None:
+            continue
+
+        refined_dists = np.array([point_line_distance(point, refined_line) for point in pts], dtype=np.float64)
+        refined_inliers = np.flatnonzero(refined_dists <= inlier_threshold)
+        if len(refined_inliers) < DOT_LINE_FIT_MIN_GROUP_SIZE:
+            continue
+
+        support = (
+            len(refined_inliers),
+            -float(np.mean(refined_dists[refined_inliers])),
+        )
+        if best_support is None or support > best_support:
+            best_support = support
+            best_line = refined_line
+            best_inliers = [int(index) for index in refined_inliers]
+
+    if best_line is None:
+        return None, None
+    return best_line, best_inliers
+
+
+def fit_ordered_dot_quad_from_lines(lines, dot_points):
+    best_score = float("inf")
+    best_quad = None
+    best_grouped = None
+
+    for permutation in itertools.permutations(range(4)):
+        corners = []
+        valid = True
+        for i in range(4):
+            line_a = lines[permutation[i]]
+            line_b = lines[permutation[(i + 1) % 4]]
+            corner = intersect_lines(line_a[0], line_a[1], line_b[0], line_b[1])
+            if corner is None:
+                valid = False
+                break
+            corners.append(corner)
+
+        if not valid:
+            continue
+
+        quad_pts = np.array(corners, dtype=np.float64)
+        if abs(cv2.contourArea(quad_pts.astype(np.float32))) < DOT_QUAD_MIN_AREA_PX:
+            continue
+        if not is_convex_ordered_quad(quad_pts):
+            continue
+
+        ordered_quad, grouped, mean_error, _ = assign_points_to_ordered_quad_edges(dot_points, quad_pts)
+        if min(len(points) for points in grouped) < DOT_LINE_FIT_MIN_GROUP_SIZE:
+            continue
+
+        score = mean_error + DOT_LINE_FIT_COUNT_WEIGHT * dot_side_count_penalty([len(points) for points in grouped])
+        if score < best_score:
+            best_score = score
+            best_quad = ordered_quad
+            best_grouped = grouped
+
+    if best_quad is None:
+        return None, None, float("inf")
+    return best_quad, best_grouped, best_score
+
+
+def fit_dot_quad_from_lines(dot_points, inlier_threshold=DOT_LINE_FIT_INLIER_PX):
+    remaining = [np.array(point, dtype=np.float64) for point in dot_points]
+    discovered_lines = []
+
+    for _ in range(4):
+        if len(remaining) < DOT_LINE_FIT_MIN_GROUP_SIZE:
+            return None, None, float("inf")
+
+        line, inliers = fit_best_ransac_dot_line(remaining, inlier_threshold=inlier_threshold)
+        if line is None or inliers is None:
+            return None, None, float("inf")
+
+        discovered_lines.append(line)
+        kept_points = []
+        dropped = set(inliers)
+        for point_idx, point in enumerate(remaining):
+            if point_idx not in dropped:
+                kept_points.append(point)
+        remaining = kept_points
+
+    best_quad, best_grouped, best_score = fit_ordered_dot_quad_from_lines(discovered_lines, dot_points)
+    if best_quad is None:
+        return None, None, float("inf")
+
+    for _ in range(DOT_LINE_FIT_REFINE_ITERS):
+        if any(len(points) < DOT_LINE_FIT_MIN_GROUP_SIZE for points in best_grouped):
+            break
+
+        refined_lines = []
+        for points in best_grouped:
+            refined_line = fit_line_through_points(points)
+            if refined_line is None:
+                refined_lines = None
+                break
+            refined_lines.append(refined_line)
+        if refined_lines is None:
+            break
+
+        refined_quad, refined_grouped, refined_score = fit_ordered_dot_quad_from_lines(refined_lines, dot_points)
+        if refined_quad is None:
+            break
+
+        best_quad = refined_quad
+        best_grouped = refined_grouped
+        if refined_score >= best_score - 1e-6:
+            best_score = refined_score
+            break
+
+        best_score = refined_score
+
+    return best_quad, best_grouped, best_score
+
+
 def fit_dot_quad(dot_centers, view="unknown", view_features=None):
     pts = np.array(dot_centers, dtype=np.float32)
     if len(pts) < MIN_DOT_POINTS:
@@ -405,15 +624,25 @@ def fit_dot_quad(dot_centers, view="unknown", view_features=None):
             best_grouped = candidate_groups
         if candidate_quad is None:
             continue
-        if candidate_score < best_score:
-            best_quad = candidate_quad
-            best_grouped = candidate_groups
-            best_score = candidate_score
+        geometry_score, geometry_info = score_dot_quad_geometry(pts, candidate_quad)
+        if geometry_info is not None and geometry_score < best_score:
+            ordered_quad, ordered_groups = geometry_info
+            best_quad = ordered_quad
+            best_grouped = ordered_groups
+            best_score = geometry_score
+
+    line_quad, line_groups, line_score = fit_dot_quad_from_lines(pts)
+    if line_quad is not None and line_score < best_score:
+        best_quad = line_quad
+        best_grouped = line_groups
+        best_score = line_score
 
     if best_quad is None:
         return None, best_grouped
 
-    quad = best_quad.astype(np.int32).reshape(-1, 1, 2)
+    ordered_quad, ordered_groups, _, _ = assign_points_to_ordered_quad_edges(pts, best_quad)
+    quad = ordered_quad.astype(np.int32).reshape(-1, 1, 2)
+    best_grouped = ordered_groups
     return quad, best_grouped
 
 
