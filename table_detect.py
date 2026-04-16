@@ -44,8 +44,22 @@ DEFAULTS = dict(
     max_scan_scale = 150,  # × 0.01 → 1.80
     n_samples      = 400,
     inlier_thresh  = 2,
+    felt_lower_h   = 84,
+    felt_lower_s   = 64,
+    felt_lower_v   = 100,
+    felt_upper_h   = 138,
+    felt_upper_s   = 235,
+    felt_upper_v   = 255,
+    felt_close_kernel = 3,
+    felt_open_kernel = 15,
+    contour_area_min_pct = 6,
+    contour_area_max_pct = 79,
+    contour_solidity_min = 44,
+    contour_center_margin_pct = 19,
+    contour_poly_epsilon_pct = 4,
 )
 
+#Params = [felt_lower_h: 84, felt_lower_s: 64, felt_lower_v: 100, felt_upper_h: 138, felt_upper_s: 235, felt_upper_v: 255, felt_close_kernel: 3, felt_open_kernel: 15, contour_area_min_pct: 6, contour_area_max_pct: 79, contour_solidity_min: 44, contour_center_margin_pct: 19, contour_poly_epsilon_pct: 4]
 WINDOW      = "detect_table_tester"
 CTRL_WINDOW = "controls"
 WARP_WIDTH  = 1000
@@ -765,16 +779,29 @@ def detect_table_edges(image, approx_carpet,
 
     return np.array(new_pts, dtype=np.int32).reshape(-1, 1, 2), debug_edges
 
-def find_table_contour(contours, image_shape):
+def odd_kernel_size(value, minimum=1):
+    value = int(round(value))
+    value = max(minimum, value)
+    if value % 2 == 0:
+        value += 1
+    return value
+
+
+def find_table_contour(contours, image_shape, params=None):
     h, w = image_shape[:2]
     image_area = h * w
     candidates = []
+    params = params or DEFAULTS
+    area_min_ratio = params.get("contour_area_min_pct", DEFAULTS["contour_area_min_pct"]) / 100.0
+    area_max_ratio = params.get("contour_area_max_pct", DEFAULTS["contour_area_max_pct"]) / 100.0
+    solidity_min = params.get("contour_solidity_min", DEFAULTS["contour_solidity_min"]) / 100.0
+    center_margin_ratio = params.get("contour_center_margin_pct", DEFAULTS["contour_center_margin_pct"]) / 100.0
 
     for c in contours:
         area = cv2.contourArea(c)
         
         # Table should be a significant portion of the image
-        if area < image_area * 0.1 or area > image_area * 0.85:
+        if area < image_area * area_min_ratio or area > image_area * area_max_ratio:
             continue
 
         # Convexity check — table should be roughly convex
@@ -783,7 +810,7 @@ def find_table_contour(contours, image_shape):
         if hull_area == 0:
             continue
         solidity = area / hull_area
-        if solidity < 0.7:  # noisy/irregular contours will fail this
+        if solidity < solidity_min:  # noisy/irregular contours will fail this
             continue
 
         # Should be roughly centered in the image
@@ -792,7 +819,7 @@ def find_table_contour(contours, image_shape):
             continue
         cx = M["m10"] / M["m00"]
         cy = M["m01"] / M["m00"]
-        if cx < w * 0.2 or cx > w * 0.8:  # centroid too far left/right
+        if cx < w * center_margin_ratio or cx > w * (1.0 - center_margin_ratio):
             continue
 
         candidates.append((area, c))
@@ -804,14 +831,16 @@ def find_table_contour(contours, image_shape):
     candidates.sort(key=lambda x: x[0], reverse=True)
     return candidates[0][1]
 
-def contour_to_quad(contour):
+def contour_to_quad(contour, params=None):
     # Get the convex hull and ONLY use these points for grouping and fitting.
     # This acts like a rubber band, completely ignoring the inward dips of the pockets.
     hull = cv2.convexHull(contour)
     hull_pts = hull.reshape(-1, 2).astype(np.float32)
 
     peri = cv2.arcLength(hull, True)
-    approx = cv2.approxPolyDP(hull, 0.02 * peri, True)
+    params = params or DEFAULTS
+    epsilon_ratio = params.get("contour_poly_epsilon_pct", DEFAULTS["contour_poly_epsilon_pct"]) / 100.0
+    approx = cv2.approxPolyDP(hull, epsilon_ratio * peri, True)
 
     if len(approx) == 4:
         guide = approx.reshape(4, 2)
@@ -871,69 +900,86 @@ def contour_to_quad(contour):
 
     return np.int32(corners).reshape(-1, 1, 2)
 
-def detect_table(image, params):
+
+def detect_carpet_quad(image, params):
     hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
-    view = resolve_view(image, params)
 
-    lower_blue = np.array([90, 130,  50])
-    upper_blue = np.array([125, 255, 255])
-    mask       = cv2.inRange(hsv, lower_blue, upper_blue)
+    lower_blue = np.array([
+        params.get("felt_lower_h", DEFAULTS["felt_lower_h"]),
+        params.get("felt_lower_s", DEFAULTS["felt_lower_s"]),
+        params.get("felt_lower_v", DEFAULTS["felt_lower_v"]),
+    ])
+    upper_blue = np.array([
+        params.get("felt_upper_h", DEFAULTS["felt_upper_h"]),
+        params.get("felt_upper_s", DEFAULTS["felt_upper_s"]),
+        params.get("felt_upper_v", DEFAULTS["felt_upper_v"]),
+    ])
+    mask = cv2.inRange(hsv, lower_blue, upper_blue)
 
-    # ── Step 1: aggressive close to seal the border bleed ─────────────────────
-    # Large kernel fills the gaps where bright scoreboard/banner pixels
-    # bleed into the felt mask at the corners
-    kernel_close = np.ones((15, 15), np.uint8)
+    kernel_close = np.ones(
+        (
+            odd_kernel_size(params.get("felt_close_kernel", DEFAULTS["felt_close_kernel"])),
+            odd_kernel_size(params.get("felt_close_kernel", DEFAULTS["felt_close_kernel"])),
+        ),
+        np.uint8,
+    )
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel_close)
 
-    # Standard open to remove noise outside the table
-    kernel_open = np.ones((5, 5), np.uint8)
+    kernel_open = np.ones(
+        (
+            odd_kernel_size(params.get("felt_open_kernel", DEFAULTS["felt_open_kernel"])),
+            odd_kernel_size(params.get("felt_open_kernel", DEFAULTS["felt_open_kernel"])),
+        ),
+        np.uint8,
+    )
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel_open)
     preflood_mask = mask.copy()
 
-    # ── Step 2: flood-fill from image border to kill background blobs ─────────
-    # Any white region touching the image border is background, not felt.
-    # Flood-fill it to black before finding contours.
-    h, w   = mask.shape[:2]
-    flood  = mask.copy()
-    # Create a border seed mask (1px frame around the image)
+    h, w = mask.shape[:2]
+    flood = mask.copy()
     border_mask = np.zeros((h + 2, w + 2), np.uint8)
     for x in range(w):
         if flood[0, x] == 255:
             cv2.floodFill(flood, border_mask, (x, 0), 0)
-        if flood[h-1, x] == 255:
-            cv2.floodFill(flood, border_mask, (x, h-1), 0)
+        if flood[h - 1, x] == 255:
+            cv2.floodFill(flood, border_mask, (x, h - 1), 0)
     for y in range(h):
         if flood[y, 0] == 255:
             cv2.floodFill(flood, border_mask, (0, y), 0)
-        if flood[y, w-1] == 255:
-            cv2.floodFill(flood, border_mask, (w-1, y), 0)
+        if flood[y, w - 1] == 255:
+            cv2.floodFill(flood, border_mask, (w - 1, y), 0)
     mask = flood
 
-    # ── Step 3: another open pass after flood-fill to clean up stragglers ─────
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel_open)
 
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    table_contour = find_table_contour(contours, image.shape)
+    table_contour = find_table_contour(contours, image.shape, params=params)
     if table_contour is None:
         fallback_mask = preflood_mask.copy()
         fallback_contours, _ = cv2.findContours(fallback_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        fallback_contour = find_table_contour(fallback_contours, image.shape)
+        fallback_contour = find_table_contour(fallback_contours, image.shape, params=params)
         if fallback_contour is not None:
             mask = fallback_mask
             table_contour = fallback_contour
         else:
             broad_mask = build_felt_mask(image)
             broad_contours, _ = cv2.findContours(broad_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-            broad_contour = find_table_contour(broad_contours, image.shape)
+            broad_contour = find_table_contour(broad_contours, image.shape, params=params)
             if broad_contour is not None:
                 mask = broad_mask
                 table_contour = broad_contour
 
-    if table_contour is not None:
-        quad = contour_to_quad(table_contour)
-        quad_ordered = order_points(quad.reshape(-1, 2)).astype(np.int32)
+    if table_contour is None:
+        return None, None
 
-    else:
+    quad = contour_to_quad(table_contour, params=params)
+    quad_ordered = order_points(quad.reshape(-1, 2)).astype(np.int32)
+    return quad_ordered, mask
+
+def detect_table(image, params):
+    view = resolve_view(image, params)
+    quad_ordered, mask = detect_carpet_quad(image, params)
+    if quad_ordered is None:
         print("Countour not found for image")
         return None, None, None, None
     
@@ -1010,7 +1056,8 @@ def print_table_eval_score(image_path, score_info):
 def build_views(image, params, image_path=None, eval_context=None):
     table_quad, carpet_quad, mask, debug_data, scan_quad = detect_table(image, params)
     view = resolve_view(image, params)
-    display_table_quad = scan_quad if scan_quad is not None else table_quad
+    #display_table_quad = scan_quad if scan_quad is not None else table_quad
+    display_table_quad = scan_quad
     warped_table, warp_src = warp_table_view_consistent(image, display_table_quad, view)
     score_info = None
 
@@ -1019,7 +1066,7 @@ def build_views(image, params, image_path=None, eval_context=None):
             score_info = score_detected_quads(
                 image_path=image_path,
                 pred_carpet=carpet_quad,
-                pred_table=table_quad,
+                pred_table=scan_quad,
                 images_by_key=eval_context["images_by_key"],
                 annotations_by_image=eval_context["annotations_by_image"],
             )
@@ -1154,17 +1201,33 @@ def build_views(image, params, image_path=None, eval_context=None):
 # Trackbar helpers
 # ══════════════════════════════════════════════════════════════════════════════
 
+TRACKBAR_SPECS = [
+    ("border_expand", DEFAULTS["border_expand"], 150),
+    ("min_scan_scale", DEFAULTS["min_scan_scale"], 100),
+    ("max_scan_scale", DEFAULTS["max_scan_scale"], 300),
+    ("n_samples", DEFAULTS["n_samples"], 1000),
+    ("inlier_thresh", DEFAULTS["inlier_thresh"], 30),
+    ("felt_lower_h", DEFAULTS["felt_lower_h"], 179),
+    ("felt_lower_s", DEFAULTS["felt_lower_s"], 255),
+    ("felt_lower_v", DEFAULTS["felt_lower_v"], 255),
+    ("felt_upper_h", DEFAULTS["felt_upper_h"], 179),
+    ("felt_upper_s", DEFAULTS["felt_upper_s"], 255),
+    ("felt_upper_v", DEFAULTS["felt_upper_v"], 255),
+    ("felt_close_kernel", DEFAULTS["felt_close_kernel"], 31),
+    ("felt_open_kernel", DEFAULTS["felt_open_kernel"], 31),
+    ("contour_area_min_pct", DEFAULTS["contour_area_min_pct"], 100),
+    ("contour_area_max_pct", DEFAULTS["contour_area_max_pct"], 100),
+    ("contour_solidity_min", DEFAULTS["contour_solidity_min"], 100),
+    ("contour_center_margin_pct", DEFAULTS["contour_center_margin_pct"], 50),
+    ("contour_poly_epsilon_pct", DEFAULTS["contour_poly_epsilon_pct"], 20),
+]
+
+
 def create_controls():
     cv2.namedWindow(CTRL_WINDOW, cv2.WINDOW_NORMAL)
     cv2.resizeWindow(CTRL_WINDOW, 700, 1000)
 
-    bars = [
-        ("border_expand",  DEFAULTS['border_expand'],  150),
-        ("min_scan_scale", DEFAULTS['min_scan_scale'], 100),
-        ("max_scan_scale", DEFAULTS['max_scan_scale'], 300),
-        ("n_samples",      DEFAULTS['n_samples'],      1000),
-        ("inlier_thresh",  DEFAULTS['inlier_thresh'],   30),
-    ]
+    bars = list(TRACKBAR_SPECS)
     for view in EDITABLE_RATIO_VIEWS:
         for edge_name in EDGE_NAMES:
             bars.append((
@@ -1182,7 +1245,17 @@ def create_controls():
 
 
 def read_params():
-    p = {name: cv2.getTrackbarPos(name, CTRL_WINDOW) for name in DEFAULTS}
+    p = {name: cv2.getTrackbarPos(name, CTRL_WINDOW) for name, _, _ in TRACKBAR_SPECS}
+    for view in EDITABLE_RATIO_VIEWS:
+        for edge_name in EDGE_NAMES:
+            p[ratio_param_key(view, edge_name, "start")] = cv2.getTrackbarPos(
+                ratio_param_key(view, edge_name, "start"),
+                CTRL_WINDOW,
+            )
+            p[ratio_param_key(view, edge_name, "end")] = cv2.getTrackbarPos(
+                ratio_param_key(view, edge_name, "end"),
+                CTRL_WINDOW,
+            )
     return p
 
 

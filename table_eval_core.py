@@ -904,3 +904,51 @@ def score_detected_quads(
         "carpet_metrics": carpet_metrics,
         "table_metrics": table_metrics,
     }
+
+
+def score_detected_carpet(
+    image_path,
+    pred_carpet,
+    images_by_key,
+    annotations_by_image,
+):
+    info, dot_centers = get_dot_centers_for_image(image_path, images_by_key, annotations_by_image)
+    if info is None:
+        raise ValueError("Image not found in COCO annotations")
+    if dot_centers is None or len(dot_centers) < MIN_DOT_POINTS:
+        raise ValueError(f"Not enough dot annotations ({0 if dot_centers is None else len(dot_centers)})")
+
+    try:
+        dot_view = classify_image_path(image_path)
+        dot_view_features = extract_view_features(image_path)
+    except Exception:
+        dot_view = "unknown"
+        dot_view_features = None
+
+    dot_quad, dot_groups = fit_dot_quad(dot_centers, view=dot_view, view_features=dot_view_features)
+    if dot_quad is None:
+        raise ValueError("Failed to fit a quadrilateral from dot annotations")
+
+    reference_scales = dot_side_scales(dot_quad, dot_groups)
+
+    carpet_metrics = quad_quality(
+        pred_carpet,
+        dot_quad,
+        expected_relation="inside",
+        reference_scales=reference_scales,
+    )
+
+    return {
+        "image": os.path.basename(image_path),
+        "dot_count": len(dot_centers),
+        "dot_centers": dot_centers,
+        "dot_groups": dot_groups,
+        "dot_view": dot_view,
+        "dot_quad": dot_quad,
+        "pred_carpet": pred_carpet,
+        "carpet_score": carpet_metrics["score"],
+        "carpet_mean_angle_deg": carpet_metrics["mean_angle_deg"],
+        "carpet_mean_distance_px": carpet_metrics["mean_distance_px"],
+        "carpet_mean_violation_px": carpet_metrics["mean_violation_px"],
+        "carpet_metrics": carpet_metrics,
+    }
