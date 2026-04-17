@@ -58,6 +58,9 @@ DEFAULTS = dict(
     contour_center_margin_pct = 19,
     contour_poly_epsilon_pct = 4,
 )
+DEFAULTS.update({
+    'felt_lower_h': 98, 'felt_lower_s': 114, 'felt_lower_v': 97, 'felt_upper_h': 117, 'felt_upper_s': 247, 'felt_upper_v': 253, 'felt_close_kernel': 5, 'felt_open_kernel': 13, 'contour_area_min_pct': 7, 'contour_area_max_pct': 77, 'contour_solidity_min': 74, 'contour_center_margin_pct': 10, 'contour_poly_epsilon_pct': 2
+})
 
 #Params = [felt_lower_h: 84, felt_lower_s: 64, felt_lower_v: 100, felt_upper_h: 138, felt_upper_s: 235, felt_upper_v: 255, felt_close_kernel: 3, felt_open_kernel: 15, contour_area_min_pct: 6, contour_area_max_pct: 79, contour_solidity_min: 44, contour_center_margin_pct: 19, contour_poly_epsilon_pct: 4]
 WINDOW      = "detect_table_tester"

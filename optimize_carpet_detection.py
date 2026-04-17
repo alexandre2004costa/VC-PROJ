@@ -21,8 +21,8 @@ DEFAULT_IMAGES_DIR = "development_set" if Path("development_set").is_dir() else 
 DEFAULT_STUDY_NAME = "carpet_detection_quality"
 DEFAULT_STORAGE = "sqlite:///carpet_detection_quality.db"
 DEFAULT_BEST_PARAMS_OUT = "output/best_carpet_detection_params.json"
-DEFAULT_SCORE_CAP = 0.98
-DEFAULT_LOW_SCORE_GAMMA = 2.0
+DEFAULT_SCORE_CAP = 0.99
+DEFAULT_LOW_SCORE_GAMMA = 3.0
 
 
 def parse_args():
@@ -102,11 +102,13 @@ def suggest_carpet_params(trial):
     params["felt_upper_v"] = trial.suggest_int("felt_upper_v", 180, 255)
     params["felt_close_kernel"] = trial.suggest_int("felt_close_kernel", 3, 31, step=2)
     params["felt_open_kernel"] = trial.suggest_int("felt_open_kernel", 3, 15, step=2)
-    params["contour_area_min_pct"] = trial.suggest_int("contour_area_min_pct", 5, 20)
-    params["contour_area_max_pct"] = trial.suggest_int("contour_area_max_pct", 60, 95)
-    params["contour_solidity_min"] = trial.suggest_int("contour_solidity_min", 40, 95)
-    params["contour_center_margin_pct"] = trial.suggest_int("contour_center_margin_pct", 5, 35)
-    params["contour_poly_epsilon_pct"] = trial.suggest_int("contour_poly_epsilon_pct", 1, 8)
+    # These are later divided by 100.0 in table_detect.py, so 0.01 search steps
+    # here allow Optuna to explore two decimal places safely.
+    params["contour_area_min_pct"] = trial.suggest_float("contour_area_min_pct", 5.0, 20.0, step=0.01)
+    params["contour_area_max_pct"] = trial.suggest_float("contour_area_max_pct", 60.0, 95.0, step=0.01)
+    params["contour_solidity_min"] = trial.suggest_float("contour_solidity_min", 40.0, 95.0, step=0.01)
+    params["contour_center_margin_pct"] = trial.suggest_float("contour_center_margin_pct", 5.0, 35.0, step=0.01)
+    params["contour_poly_epsilon_pct"] = trial.suggest_float("contour_poly_epsilon_pct", 1.0, 8.0, step=0.01)
 
     if params["felt_upper_h"] <= params["felt_lower_h"]:
         params["felt_upper_h"] = min(179, params["felt_lower_h"] + 1)
@@ -115,7 +117,7 @@ def suggest_carpet_params(trial):
     if params["felt_upper_v"] <= params["felt_lower_v"]:
         params["felt_upper_v"] = min(255, params["felt_lower_v"] + 1)
     if params["contour_area_max_pct"] <= params["contour_area_min_pct"]:
-        params["contour_area_max_pct"] = min(99, params["contour_area_min_pct"] + 1)
+        params["contour_area_max_pct"] = min(99.99, params["contour_area_min_pct"] + 0.01)
 
     return params
 
