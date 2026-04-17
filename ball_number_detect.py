@@ -236,6 +236,9 @@ CANONICAL_HUES = {
     "purple": 138.0,
 }
 
+HIST_CORREL_WEIGHT = 0.60
+HIST_INTERSECT_WEIGHT = 0.40
+
 
 def ensure_dir(path):
     os.makedirs(path, exist_ok=True)
@@ -412,10 +415,16 @@ def score_ball_color_candidates(features):
     value = float(features.get("hist_v", features["median_v"]))
 
     for color, ideal_hist in IDEAL_HISTS.items():
-        # Compara o pico da bola real com o pico da cor ideal (Retorna valor entre -1 e 1)
-        score = cv2.compareHist(hist, ideal_hist, cv2.HISTCMP_CORREL)
-        score = max(0.0, score) # Ignora as que dão correlação negativa
-        
+        # A correlação mede a semelhança global da forma do histograma.
+        corr_score = cv2.compareHist(hist, ideal_hist, cv2.HISTCMP_CORREL)
+        corr_score = max(0.0, float(corr_score))
+
+        # A interseção penaliza histogramas mais espalhados ou contaminados por ruído.
+        inter_score = cv2.compareHist(hist, ideal_hist, cv2.HISTCMP_INTERSECT)
+        inter_score = max(0.0, float(inter_score))
+
+        score = HIST_CORREL_WEIGHT * corr_score + HIST_INTERSECT_WEIGHT * inter_score
+
         # O vermelho e o bordô (maroon) são parecidos no Matiz, diferenciamos pela Luminosidade (Value)
         if color == "red":
             score *= clamp01(0.60 + 0.40 * clamp01((value - 90.0) / 60.0))
@@ -425,7 +434,6 @@ def score_ball_color_candidates(features):
         scores[color] = float(score)
 
     return scores
-
 
 def classify_ball_color(features):
     scores = score_ball_color_candidates(features)
