@@ -25,6 +25,7 @@ from task1 import (
 
 DEFAULT_DEBUG_DIR = "output/ball_number_debug"
 DEFAULT_OUTPUT_JSON = "output/ball_numbers.json"
+DEFAULT_COLOR_PROTOTYPES_JSON = "output/color_hist_prototypes.json"
 FAMILY_FEATURE_NAMES = [
     "c22_low",
     "c22_high",
@@ -238,6 +239,8 @@ CANONICAL_HUES = {
 
 HIST_CORREL_WEIGHT = 0.60
 HIST_INTERSECT_WEIGHT = 0.40
+PROTOTYPE_CORREL_WEIGHT = 0.55
+PROTOTYPE_INTERSECT_WEIGHT = 0.45
 
 
 def ensure_dir(path):
@@ -400,10 +403,53 @@ def create_ideal_hist(target_hue):
     cv2.normalize(ideal, ideal, alpha=0, beta=1, norm_type=cv2.NORM_MINMAX)
     return ideal
 
-# Criamos as referências 1 única vez para ser super rápido
+
+def normalize_hist(hist):
+    if hist is None:
+        return None
+    hist = np.asarray(hist, dtype=np.float32).reshape(-1, 1)
+    if hist.shape[0] != 180:
+        return None
+    if float(hist.max()) <= 0.0:
+        return None
+    hist = hist.copy()
+    cv2.normalize(hist, hist, alpha=0, beta=1, norm_type=cv2.NORM_MINMAX)
+    return hist
+
+
+def load_color_prototypes(prototypes_path=DEFAULT_COLOR_PROTOTYPES_JSON):
+    if not prototypes_path or not os.path.isfile(prototypes_path):
+        return {}
+
+    try:
+        with open(prototypes_path, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+    except Exception:
+        return {}
+
+    prototypes = {}
+    for color_name, value in raw.items():
+        if color_name not in SOLID_NUMBER_BY_COLOR:
+            continue
+
+        hist_list = value if isinstance(value, list) else [value]
+        normalized = []
+        for hist in hist_list:
+            normalized_hist = normalize_hist(hist)
+            if normalized_hist is not None:
+                normalized.append(normalized_hist)
+
+        if normalized:
+            prototypes[color_name] = normalized
+
+    return prototypes
+
+
+# Fallbacks gaussianos usados apenas se ainda não existirem protótipos reais no JSON.
 IDEAL_HISTS = {color: create_ideal_hist(hue) for color, hue in CANONICAL_HUES.items()}
 IDEAL_HISTS["red"] = create_ideal_hist(0.0)
 IDEAL_HISTS["maroon"] = create_ideal_hist(170.0)
+COLOR_PROTOTYPES = load_color_prototypes()
 
 
 def score_ball_color_candidates(features):
@@ -411,19 +457,38 @@ def score_ball_color_candidates(features):
     if features is None or features.get("hue_hist") is None:
         return scores
 
-    hist = features["hue_hist"]
+    hist = normalize_hist(features["hue_hist"])
+    if hist is None:
+        return scores
+
     value = float(features.get("hist_v", features["median_v"]))
 
-    for color, ideal_hist in IDEAL_HISTS.items():
-        # A correlação mede a semelhança global da forma do histograma.
-        corr_score = cv2.compareHist(hist, ideal_hist, cv2.HISTCMP_CORREL)
-        corr_score = max(0.0, float(corr_score))
+    for color in SOLID_NUMBER_BY_COLOR:
+        prototypes = COLOR_PROTOTYPES.get(color, [])
 
-        # A interseção penaliza histogramas mais espalhados ou contaminados por ruído.
-        inter_score = cv2.compareHist(hist, ideal_hist, cv2.HISTCMP_INTERSECT)
-        inter_score = max(0.0, float(inter_score))
+        if prototypes:
+            prototype_scores = []
+            for prototype_hist in prototypes:
+                corr_score = cv2.compareHist(hist, prototype_hist, cv2.HISTCMP_CORREL)
+                corr_score = max(0.0, float(corr_score))
 
-        score = HIST_CORREL_WEIGHT * corr_score + HIST_INTERSECT_WEIGHT * inter_score
+                inter_score = cv2.compareHist(hist, prototype_hist, cv2.HISTCMP_INTERSECT)
+                inter_score = max(0.0, float(inter_score))
+
+                prototype_scores.append(
+                    PROTOTYPE_CORREL_WEIGHT * corr_score + PROTOTYPE_INTERSECT_WEIGHT * inter_score
+                )
+
+            score = max(prototype_scores) if prototype_scores else 0.0
+        else:
+            ideal_hist = IDEAL_HISTS[color]
+            corr_score = cv2.compareHist(hist, ideal_hist, cv2.HISTCMP_CORREL)
+            corr_score = max(0.0, float(corr_score))
+
+            inter_score = cv2.compareHist(hist, ideal_hist, cv2.HISTCMP_INTERSECT)
+            inter_score = max(0.0, float(inter_score))
+
+            score = HIST_CORREL_WEIGHT * corr_score + HIST_INTERSECT_WEIGHT * inter_score
 
         # O vermelho e o bordô (maroon) são parecidos no Matiz, diferenciamos pela Luminosidade (Value)
         if color == "red":
@@ -881,7 +946,15 @@ def main():
         default=DEFAULT_OUTPUT_JSON,
         help="Where to save the aggregated predictions JSON.",
     )
+    parser.add_argument(
+        "--color-prototypes-json",
+        default=DEFAULT_COLOR_PROTOTYPES_JSON,
+        help="JSON file with real hue-histogram prototypes per color.",
+    )
     args = parser.parse_args()
+
+    global COLOR_PROTOTYPES
+    COLOR_PROTOTYPES = load_color_prototypes(args.color_prototypes_json)
 
     ensure_dir(os.path.dirname(args.output_json) or ".")
     ensure_dir(args.debug_dir)
