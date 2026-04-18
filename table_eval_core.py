@@ -13,6 +13,7 @@ from table import order_points
 
 DEFAULT_COCO_PATH = "original/_annotations.coco.json"
 DEFAULT_IMAGES_DIR = str(Path(DEFAULT_COCO_PATH).parent)
+DEFAULT_MANUAL_TABLE_QUADS_PATH = "output/manual_table_annotations/manual_table_quads.json"
 DOT_CATEGORY_NAME = "Dot"
 DOT_POSITION_RATIO = 0.50
 IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".bmp", ".webp")
@@ -39,6 +40,74 @@ DOT_LINE_FIT_REFINE_ITERS = 3
 DOT_LINE_FIT_COUNT_WEIGHT = 2.0
 DOT_QUAD_MIN_AREA_PX = 1000.0
 PERSPECTIVE_TOP_EDGE_WEIGHT = 2.0
+TABLE_OUTSIDE_DISTANCE_WEIGHT = 2.0
+TABLE_INSIDE_DISTANCE_WEIGHT = 1.0
+
+_MANUAL_TABLE_CACHE = {}
+
+
+def image_lookup_keys(image_name):
+    basename = os.path.basename(image_name).lower()
+    stem = os.path.splitext(basename)[0]
+
+    keys = {basename, stem}
+    if ".rf." in stem:
+        before_rf = stem.split(".rf.")[0]
+        keys.add(before_rf)
+        keys.add(before_rf.replace("_png", ""))
+    else:
+        keys.add(stem.split("_")[0])
+
+    return keys
+
+
+def load_manual_table_annotations(manual_json_path=DEFAULT_MANUAL_TABLE_QUADS_PATH):
+    manual_json_path = str(manual_json_path)
+    cached = _MANUAL_TABLE_CACHE.get(manual_json_path)
+    if cached is not None:
+        return cached
+
+    path = Path(manual_json_path)
+    if not path.is_file():
+        _MANUAL_TABLE_CACHE[manual_json_path] = {}
+        return {}
+
+    with path.open("r", encoding="utf-8") as handle:
+        payload = json.load(handle)
+
+    records_by_key = {}
+    for record in payload.get("images", []):
+        quad_points = record.get("quad_points")
+        if quad_points is None or len(quad_points) != 4:
+            continue
+
+        quad = order_points(np.array(quad_points, dtype=np.float32).reshape(4, 2)).astype(np.int32)
+        candidates = set()
+        for field in ("image_name", "image_path"):
+            value = record.get(field)
+            if value:
+                candidates.update(image_lookup_keys(value))
+
+        for key in candidates:
+            records_by_key[key] = {
+                "image_name": record.get("image_name"),
+                "quad": quad,
+            }
+
+    _MANUAL_TABLE_CACHE[manual_json_path] = records_by_key
+    return records_by_key
+
+
+def get_manual_table_quad_for_image(image_path, manual_annotations=None):
+    annotations = manual_annotations
+    if annotations is None:
+        annotations = load_manual_table_annotations()
+
+    for key in image_lookup_keys(image_path):
+        record = annotations.get(key)
+        if record is not None:
+            return record["quad"]
+    return None
 
 
 def load_coco_annotations(coco_json_path):
@@ -95,18 +164,7 @@ def load_coco_annotations(coco_json_path):
 
 
 def find_image_info(image_path, images_by_key):
-    basename = os.path.basename(image_path).lower()
-    stem = os.path.splitext(basename)[0]
-
-    candidates = [basename, stem]
-    if ".rf." in stem:
-        before_rf = stem.split(".rf.")[0]
-        candidates.append(before_rf)
-        candidates.append(before_rf.replace("_png", ""))
-    else:
-        candidates.append(stem.split("_")[0])
-
-    for key in candidates:
+    for key in image_lookup_keys(image_path):
         info = images_by_key.get(key)
         if info is not None:
             return info
@@ -873,6 +931,14 @@ def quad_gap_quality(pred_quad, anchor_quad, reference_quad, reference_scales=No
             "edge_parallel_scores": [0.0, 0.0, 0.0, 0.0],
             "edge_distance_scores": [0.0, 0.0, 0.0, 0.0],
             "edge_relation_scores": [0.0, 0.0, 0.0, 0.0],
+            "edge_signed_distance_px": [float("inf"), float("inf"), float("inf"), float("inf")],
+            "edge_outside_error_px": [float("inf"), float("inf"), float("inf"), float("inf")],
+            "edge_inside_error_px": [float("inf"), float("inf"), float("inf"), float("inf")],
+            "edge_weighted_distance_px": [float("inf"), float("inf"), float("inf"), float("inf")],
+            "mean_signed_distance_px": float("inf"),
+            "mean_outside_error_px": float("inf"),
+            "mean_inside_error_px": float("inf"),
+            "mean_weighted_distance_px": float("inf"),
             "score": 0.0,
         }
 
@@ -883,6 +949,10 @@ def quad_gap_quality(pred_quad, anchor_quad, reference_quad, reference_scales=No
     edge_distances_px = []
     edge_violation_px = []
     edge_gap_error_px = []
+    edge_signed_distance_px = []
+    edge_outside_error_px = []
+    edge_inside_error_px = []
+    edge_weighted_distance_px = []
 
     for edge_idx, (pred_edge, anchor_edge, ref_edge) in enumerate(zip(pred_edges, anchor_edges, ref_edges)):
         pred_dir = pred_edge["direction"]
@@ -896,24 +966,33 @@ def quad_gap_quality(pred_quad, anchor_quad, reference_quad, reference_scales=No
         ref_d1 = float(np.dot(ref_edge["p1"] - anchor_edge["p1"], anchor_edge["normal"]))
         ref_d2 = float(np.dot(ref_edge["p2"] - anchor_edge["p1"], anchor_edge["normal"]))
 
-        gap_error = max(abs(pred_d1 - ref_d1), abs(pred_d2 - ref_d2))
-        outside_violation = max(max(0.0, -pred_d1), max(0.0, -pred_d2))
+        signed_distance = 0.5 * ((pred_d1 - ref_d1) + (pred_d2 - ref_d2))
+        abs_distance = abs(signed_distance)
+        outside_error = max(0.0, signed_distance)
+        inside_error = max(0.0, -signed_distance)
+        weighted_distance = (
+            TABLE_OUTSIDE_DISTANCE_WEIGHT * outside_error
+            + TABLE_INSIDE_DISTANCE_WEIGHT * inside_error
+        )
 
         ref_scale = anchor_edge["length"]
         if reference_scales is not None and edge_idx < len(reference_scales):
             ref_scale = max(float(reference_scales[edge_idx]), 1.0)
 
-        distance_score = ref_scale / (ref_scale + gap_error)
-        base_relation_score = ref_scale / (ref_scale + outside_violation)
-        relation_score = base_relation_score * base_relation_score
+        distance_score = ref_scale / (ref_scale + weighted_distance)
+        relation_score = 1.0
 
         edge_parallel_scores.append(parallel_score)
         edge_distance_scores.append(distance_score)
         edge_relation_scores.append(relation_score)
         edge_angles_deg.append(angle_deg)
-        edge_distances_px.append(gap_error)
-        edge_violation_px.append(outside_violation)
-        edge_gap_error_px.append(gap_error)
+        edge_distances_px.append(abs_distance)
+        edge_violation_px.append(weighted_distance)
+        edge_gap_error_px.append(abs_distance)
+        edge_signed_distance_px.append(signed_distance)
+        edge_outside_error_px.append(outside_error)
+        edge_inside_error_px.append(inside_error)
+        edge_weighted_distance_px.append(weighted_distance)
 
     edge_scores = [
         parallel * relation * distance
@@ -932,10 +1011,18 @@ def quad_gap_quality(pred_quad, anchor_quad, reference_quad, reference_scales=No
         "mean_distance_px": float(np.mean(edge_distances_px)),
         "mean_violation_px": float(np.mean(edge_violation_px)),
         "mean_gap_error_px": float(np.mean(edge_gap_error_px)),
+        "mean_signed_distance_px": float(np.mean(edge_signed_distance_px)),
+        "mean_outside_error_px": float(np.mean(edge_outside_error_px)),
+        "mean_inside_error_px": float(np.mean(edge_inside_error_px)),
+        "mean_weighted_distance_px": float(np.mean(edge_weighted_distance_px)),
         "edge_angles_deg": edge_angles_deg,
         "edge_distances_px": edge_distances_px,
         "edge_violation_px": edge_violation_px,
         "edge_gap_error_px": edge_gap_error_px,
+        "edge_signed_distance_px": edge_signed_distance_px,
+        "edge_outside_error_px": edge_outside_error_px,
+        "edge_inside_error_px": edge_inside_error_px,
+        "edge_weighted_distance_px": edge_weighted_distance_px,
         "edge_parallel_scores": edge_parallel_scores,
         "edge_distance_scores": edge_distance_scores,
         "edge_relation_scores": edge_relation_scores,
@@ -969,6 +1056,9 @@ def score_detected_quads(
 
     reference_scales = dot_side_scales(dot_quad, dot_groups)
     _, ref_table_quad = build_reference_quads_from_dot_quad(dot_quad, TABLE_REAL)
+    manual_table_quad = get_manual_table_quad_for_image(image_path)
+    gt_table_quad = manual_table_quad if manual_table_quad is not None else ref_table_quad
+    table_reference_source = "manual_table_quad" if manual_table_quad is not None else "dot_derived_table_quad"
     table_edge_weights = [1.0, 1.0, 1.0, 1.0]
     if dot_view in ("front", "side"):
         table_edge_weights[0] = PERSPECTIVE_TOP_EDGE_WEIGHT
@@ -982,7 +1072,7 @@ def score_detected_quads(
     table_metrics = quad_gap_quality(
         pred_table,
         dot_quad,
-        ref_table_quad,
+        gt_table_quad,
         reference_scales=reference_scales,
         edge_weights=table_edge_weights,
     )
@@ -995,7 +1085,10 @@ def score_detected_quads(
         "dot_groups": dot_groups,
         "dot_view": dot_view,
         "dot_quad": dot_quad,
-        "ref_table_quad": ref_table_quad,
+        "ref_table_quad": gt_table_quad,
+        "dot_derived_table_quad": ref_table_quad,
+        "manual_table_quad": manual_table_quad,
+        "table_reference_source": table_reference_source,
         "pred_carpet": pred_carpet,
         "pred_table": pred_table,
         "carpet_score": carpet_metrics["score"],
@@ -1007,6 +1100,10 @@ def score_detected_quads(
         "table_mean_angle_deg": table_metrics["mean_angle_deg"],
         "table_mean_distance_px": table_metrics["mean_distance_px"],
         "table_mean_violation_px": table_metrics["mean_violation_px"],
+        "table_mean_signed_distance_px": table_metrics["mean_signed_distance_px"],
+        "table_mean_outside_error_px": table_metrics["mean_outside_error_px"],
+        "table_mean_inside_error_px": table_metrics["mean_inside_error_px"],
+        "table_mean_weighted_distance_px": table_metrics["mean_weighted_distance_px"],
         "carpet_metrics": carpet_metrics,
         "table_metrics": table_metrics,
     }

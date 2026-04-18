@@ -28,10 +28,14 @@ DEFAULT_IMAGES_DIR = "original" if Path("original").is_dir() else "new"
 DEFAULT_STUDY_NAME = "table_overall_quality"
 DEFAULT_STORAGE = "sqlite:///table_quality_optuna.db"
 DEFAULT_BEST_PARAMS_OUT = "output/best_table_quality_params.json"
+DEFAULT_CARPET_PARAMS_CANDIDATES = (
+    "output/best_carpet_detection_params_99.json",
+    "output/best_carpet_detection_params.json",
+)
 DEFAULT_TARGET_SCORE = "table"
 DEFAULT_SCORE_CAP = 0.99
-DEFAULT_LOW_SCORE_GAMMA = 5.0
-DEFAULT_MIN_TABLE_SCORE = 0.50
+DEFAULT_LOW_SCORE_GAMMA = 3.0
+DEFAULT_MIN_TABLE_SCORE = 0.30
 RATIO_PARAM_PAD = 120
 CARPET_INT_PAD = {
     "felt_lower_h": 8,
@@ -53,6 +57,28 @@ CARPET_FLOAT_PAD = {
 FLOAT_STEP = 0.01
 MIN_SCAN_SCALE_BOUNDS = (5, 100)
 MAX_SCAN_SCALE_BOUNDS = (40, 300)
+CARPET_PARAM_KEYS = (
+    "felt_lower_h",
+    "felt_lower_s",
+    "felt_lower_v",
+    "felt_upper_h",
+    "felt_upper_s",
+    "felt_upper_v",
+    "felt_close_kernel",
+    "felt_open_kernel",
+    "contour_area_min_pct",
+    "contour_area_max_pct",
+    "contour_solidity_min",
+    "contour_center_margin_pct",
+    "contour_poly_epsilon_pct",
+)
+
+
+def default_frozen_carpet_params_path():
+    for candidate in DEFAULT_CARPET_PARAMS_CANDIDATES:
+        if Path(candidate).is_file():
+            return candidate
+    return None
 
 
 def parse_args():
@@ -66,7 +92,7 @@ def parse_args():
     parser.add_argument("--coco-json", default=DEFAULT_COCO_PATH)
     parser.add_argument("--study-name", default=DEFAULT_STUDY_NAME)
     parser.add_argument("--storage", default=DEFAULT_STORAGE)
-    parser.add_argument("--n-trials", type=int, default=100)
+    parser.add_argument("--n-trials", type=int, default=500)
     parser.add_argument("--timeout", type=int, default=None, help="Timeout in seconds.")
     parser.add_argument("--limit", type=int, default=None, help="Only use the first N eligible images.")
     parser.add_argument("--seed", type=int, default=42)
@@ -120,6 +146,14 @@ def parse_args():
         type=float,
         default=DEFAULT_MIN_TABLE_SCORE,
         help="Hard-prune threshold for per-image table score when optimizing table quality.",
+    )
+    parser.add_argument(
+        "--freeze-carpet-params",
+        default=default_frozen_carpet_params_path(),
+        help=(
+            "JSON file with already-found carpet params. If provided, carpet-related params "
+            "are frozen and only table-related params are optimized."
+        ),
     )
     return parser.parse_args()
 
@@ -183,101 +217,127 @@ def stepped_float_bounds(center, pad, lower_limit=0.01, upper_limit=99.99, step=
     return low_i / scale, high_i / scale
 
 
-def suggest_params(trial):
-    params = DEFAULTS.copy()
+def load_frozen_carpet_params(json_path):
+    if not json_path:
+        return {}
 
-    params["felt_lower_h"] = trial.suggest_int(
-        "felt_lower_h",
-        max(0, DEFAULTS["felt_lower_h"] - CARPET_INT_PAD["felt_lower_h"]),
-        min(179, DEFAULTS["felt_lower_h"] + CARPET_INT_PAD["felt_lower_h"]),
-    )
-    params["felt_lower_s"] = trial.suggest_int(
-        "felt_lower_s",
-        max(0, DEFAULTS["felt_lower_s"] - CARPET_INT_PAD["felt_lower_s"]),
-        min(255, DEFAULTS["felt_lower_s"] + CARPET_INT_PAD["felt_lower_s"]),
-    )
-    params["felt_lower_v"] = trial.suggest_int(
-        "felt_lower_v",
-        max(0, DEFAULTS["felt_lower_v"] - CARPET_INT_PAD["felt_lower_v"]),
-        min(255, DEFAULTS["felt_lower_v"] + CARPET_INT_PAD["felt_lower_v"]),
-    )
-    params["felt_upper_h"] = trial.suggest_int(
-        "felt_upper_h",
-        max(0, DEFAULTS["felt_upper_h"] - CARPET_INT_PAD["felt_upper_h"]),
-        min(179, DEFAULTS["felt_upper_h"] + CARPET_INT_PAD["felt_upper_h"]),
-    )
-    params["felt_upper_s"] = trial.suggest_int(
-        "felt_upper_s",
-        max(0, DEFAULTS["felt_upper_s"] - CARPET_INT_PAD["felt_upper_s"]),
-        min(255, DEFAULTS["felt_upper_s"] + CARPET_INT_PAD["felt_upper_s"]),
-    )
-    params["felt_upper_v"] = trial.suggest_int(
-        "felt_upper_v",
-        max(0, DEFAULTS["felt_upper_v"] - CARPET_INT_PAD["felt_upper_v"]),
-        min(255, DEFAULTS["felt_upper_v"] + CARPET_INT_PAD["felt_upper_v"]),
-    )
-    params["felt_close_kernel"] = trial.suggest_int(
-        "felt_close_kernel",
-        max(3, DEFAULTS["felt_close_kernel"] - CARPET_INT_PAD["felt_close_kernel"]),
-        min(31, DEFAULTS["felt_close_kernel"] + CARPET_INT_PAD["felt_close_kernel"]),
-        step=2,
-    )
-    params["felt_open_kernel"] = trial.suggest_int(
-        "felt_open_kernel",
-        max(3, DEFAULTS["felt_open_kernel"] - CARPET_INT_PAD["felt_open_kernel"]),
-        min(15, DEFAULTS["felt_open_kernel"] + CARPET_INT_PAD["felt_open_kernel"]),
-        step=2,
-    )
-    area_min_low, area_min_high = stepped_float_bounds(
-        DEFAULTS["contour_area_min_pct"],
-        CARPET_FLOAT_PAD["contour_area_min_pct"],
-    )
-    params["contour_area_min_pct"] = trial.suggest_float(
-        "contour_area_min_pct",
-        area_min_low,
-        area_min_high,
-        step=FLOAT_STEP,
-    )
-    area_max_low, area_max_high = stepped_float_bounds(
-        DEFAULTS["contour_area_max_pct"],
-        CARPET_FLOAT_PAD["contour_area_max_pct"],
-    )
-    params["contour_area_max_pct"] = trial.suggest_float(
-        "contour_area_max_pct",
-        area_max_low,
-        area_max_high,
-        step=FLOAT_STEP,
-    )
-    solidity_low, solidity_high = stepped_float_bounds(
-        DEFAULTS["contour_solidity_min"],
-        CARPET_FLOAT_PAD["contour_solidity_min"],
-    )
-    params["contour_solidity_min"] = trial.suggest_float(
-        "contour_solidity_min",
-        solidity_low,
-        solidity_high,
-        step=FLOAT_STEP,
-    )
-    center_margin_low, center_margin_high = stepped_float_bounds(
-        DEFAULTS["contour_center_margin_pct"],
-        CARPET_FLOAT_PAD["contour_center_margin_pct"],
-    )
-    params["contour_center_margin_pct"] = trial.suggest_float(
-        "contour_center_margin_pct",
-        center_margin_low,
-        center_margin_high,
-        step=FLOAT_STEP,
-    )
-    epsilon_low, epsilon_high = stepped_float_bounds(
-        DEFAULTS["contour_poly_epsilon_pct"],
-        CARPET_FLOAT_PAD["contour_poly_epsilon_pct"],
-    )
-    params["contour_poly_epsilon_pct"] = trial.suggest_float(
-        "contour_poly_epsilon_pct",
-        epsilon_low,
-        epsilon_high,
-        step=FLOAT_STEP,
-    )
+    payload = json.loads(Path(json_path).read_text(encoding="utf-8"))
+    source = payload.get("best_params_raw")
+    if source is None:
+        source = payload.get("best_params")
+    if source is None:
+        raise ValueError(f"No best params found in carpet params file: {json_path}")
+
+    frozen = {}
+    for key in CARPET_PARAM_KEYS:
+        if key in source:
+            frozen[key] = source[key]
+    missing = [key for key in CARPET_PARAM_KEYS if key not in frozen]
+    if missing:
+        raise ValueError(
+            f"Missing carpet params in {json_path}: {', '.join(missing)}"
+        )
+    return frozen
+
+
+def suggest_params(trial, frozen_carpet_params=None):
+    params = DEFAULTS.copy()
+    if frozen_carpet_params:
+        params.update(frozen_carpet_params)
+
+    if not frozen_carpet_params:
+        params["felt_lower_h"] = trial.suggest_int(
+            "felt_lower_h",
+            max(0, DEFAULTS["felt_lower_h"] - CARPET_INT_PAD["felt_lower_h"]),
+            min(179, DEFAULTS["felt_lower_h"] + CARPET_INT_PAD["felt_lower_h"]),
+        )
+        params["felt_lower_s"] = trial.suggest_int(
+            "felt_lower_s",
+            max(0, DEFAULTS["felt_lower_s"] - CARPET_INT_PAD["felt_lower_s"]),
+            min(255, DEFAULTS["felt_lower_s"] + CARPET_INT_PAD["felt_lower_s"]),
+        )
+        params["felt_lower_v"] = trial.suggest_int(
+            "felt_lower_v",
+            max(0, DEFAULTS["felt_lower_v"] - CARPET_INT_PAD["felt_lower_v"]),
+            min(255, DEFAULTS["felt_lower_v"] + CARPET_INT_PAD["felt_lower_v"]),
+        )
+        params["felt_upper_h"] = trial.suggest_int(
+            "felt_upper_h",
+            max(0, DEFAULTS["felt_upper_h"] - CARPET_INT_PAD["felt_upper_h"]),
+            min(179, DEFAULTS["felt_upper_h"] + CARPET_INT_PAD["felt_upper_h"]),
+        )
+        params["felt_upper_s"] = trial.suggest_int(
+            "felt_upper_s",
+            max(0, DEFAULTS["felt_upper_s"] - CARPET_INT_PAD["felt_upper_s"]),
+            min(255, DEFAULTS["felt_upper_s"] + CARPET_INT_PAD["felt_upper_s"]),
+        )
+        params["felt_upper_v"] = trial.suggest_int(
+            "felt_upper_v",
+            max(0, DEFAULTS["felt_upper_v"] - CARPET_INT_PAD["felt_upper_v"]),
+            min(255, DEFAULTS["felt_upper_v"] + CARPET_INT_PAD["felt_upper_v"]),
+        )
+        params["felt_close_kernel"] = trial.suggest_int(
+            "felt_close_kernel",
+            max(3, DEFAULTS["felt_close_kernel"] - CARPET_INT_PAD["felt_close_kernel"]),
+            min(31, DEFAULTS["felt_close_kernel"] + CARPET_INT_PAD["felt_close_kernel"]),
+            step=2,
+        )
+        params["felt_open_kernel"] = trial.suggest_int(
+            "felt_open_kernel",
+            max(3, DEFAULTS["felt_open_kernel"] - CARPET_INT_PAD["felt_open_kernel"]),
+            min(15, DEFAULTS["felt_open_kernel"] + CARPET_INT_PAD["felt_open_kernel"]),
+            step=2,
+        )
+        area_min_low, area_min_high = stepped_float_bounds(
+            DEFAULTS["contour_area_min_pct"],
+            CARPET_FLOAT_PAD["contour_area_min_pct"],
+        )
+        params["contour_area_min_pct"] = trial.suggest_float(
+            "contour_area_min_pct",
+            area_min_low,
+            area_min_high,
+            step=FLOAT_STEP,
+        )
+        area_max_low, area_max_high = stepped_float_bounds(
+            DEFAULTS["contour_area_max_pct"],
+            CARPET_FLOAT_PAD["contour_area_max_pct"],
+        )
+        params["contour_area_max_pct"] = trial.suggest_float(
+            "contour_area_max_pct",
+            area_max_low,
+            area_max_high,
+            step=FLOAT_STEP,
+        )
+        solidity_low, solidity_high = stepped_float_bounds(
+            DEFAULTS["contour_solidity_min"],
+            CARPET_FLOAT_PAD["contour_solidity_min"],
+        )
+        params["contour_solidity_min"] = trial.suggest_float(
+            "contour_solidity_min",
+            solidity_low,
+            solidity_high,
+            step=FLOAT_STEP,
+        )
+        center_margin_low, center_margin_high = stepped_float_bounds(
+            DEFAULTS["contour_center_margin_pct"],
+            CARPET_FLOAT_PAD["contour_center_margin_pct"],
+        )
+        params["contour_center_margin_pct"] = trial.suggest_float(
+            "contour_center_margin_pct",
+            center_margin_low,
+            center_margin_high,
+            step=FLOAT_STEP,
+        )
+        epsilon_low, epsilon_high = stepped_float_bounds(
+            DEFAULTS["contour_poly_epsilon_pct"],
+            CARPET_FLOAT_PAD["contour_poly_epsilon_pct"],
+        )
+        params["contour_poly_epsilon_pct"] = trial.suggest_float(
+            "contour_poly_epsilon_pct",
+            epsilon_low,
+            epsilon_high,
+            step=FLOAT_STEP,
+        )
 
     params["border_expand"] = trial.suggest_int("border_expand", 5, 150)
     params["max_scan_scale"] = trial.suggest_float(
@@ -292,7 +352,7 @@ def suggest_params(trial):
         MIN_SCAN_SCALE_BOUNDS[1] / 100.0,
         step=FLOAT_STEP,
     ) * 100.0
-    params["n_samples"] = 100
+    params["n_samples"] = 20
     params["inlier_thresh"] = trial.suggest_float("inlier_thresh", 1.0, 12.0, step=FLOAT_STEP)
 
     for key in sorted(DEFAULTS):
@@ -329,6 +389,34 @@ def suggest_params(trial):
 
 def trial_seed(base_seed, trial_number, image_index):
     return int(base_seed + trial_number * 100003 + image_index)
+
+
+def default_trial_params():
+    params = {
+        "felt_lower_h": DEFAULTS["felt_lower_h"],
+        "felt_lower_s": DEFAULTS["felt_lower_s"],
+        "felt_lower_v": DEFAULTS["felt_lower_v"],
+        "felt_upper_h": DEFAULTS["felt_upper_h"],
+        "felt_upper_s": DEFAULTS["felt_upper_s"],
+        "felt_upper_v": DEFAULTS["felt_upper_v"],
+        "felt_close_kernel": DEFAULTS["felt_close_kernel"],
+        "felt_open_kernel": DEFAULTS["felt_open_kernel"],
+        "contour_area_min_pct": DEFAULTS["contour_area_min_pct"],
+        "contour_area_max_pct": DEFAULTS["contour_area_max_pct"],
+        "contour_solidity_min": DEFAULTS["contour_solidity_min"],
+        "contour_center_margin_pct": DEFAULTS["contour_center_margin_pct"],
+        "contour_poly_epsilon_pct": DEFAULTS["contour_poly_epsilon_pct"],
+        "border_expand": DEFAULTS["border_expand"],
+        "max_scan_scale": DEFAULTS["max_scan_scale"] / 100.0,
+        "min_scan_scale": DEFAULTS["min_scan_scale"] / 100.0,
+        "inlier_thresh": DEFAULTS["inlier_thresh"],
+    }
+
+    for key in sorted(DEFAULTS):
+        if key.startswith(("front_", "side_")):
+            params[key] = DEFAULTS[key] / RATIO_TRACKBAR_SCALE
+
+    return params
 
 
 def metric_key_for_target(target_score):
@@ -581,6 +669,12 @@ def main():
     optuna.logging.set_verbosity(optuna.logging.INFO)
     warnings.filterwarnings("ignore", category=optuna.exceptions.ExperimentalWarning)
 
+    frozen_carpet_params = load_frozen_carpet_params(args.freeze_carpet_params)
+    if frozen_carpet_params:
+        print(f"Freezing carpet params from {args.freeze_carpet_params}")
+    else:
+        print("No frozen carpet params provided; optimizing carpet and table params together.")
+
     images_by_key, annotations_by_image, _ = load_coco_annotations(args.coco_json)
     dataset, skipped = load_dataset(
         images_dir=args.images_dir,
@@ -620,9 +714,20 @@ def main():
         sampler=sampler,
         pruner=pruner,
     )
+    baseline_trial_params = default_trial_params()
+    baseline_trial_params.update(frozen_carpet_params)
+    study.enqueue_trial(
+        baseline_trial_params,
+        user_attrs={
+            "seeded_from": "table_detect.DEFAULTS",
+            "frozen_carpet_params": bool(frozen_carpet_params),
+        },
+        skip_if_exists=True,
+    )
+    print("Enqueued baseline trial from table_detect.DEFAULTS (skip_if_exists=True)")
 
     def objective(trial):
-        params = suggest_params(trial)
+        params = suggest_params(trial, frozen_carpet_params=frozen_carpet_params)
         metrics = evaluate_params(
             params=params,
             dataset=dataset,

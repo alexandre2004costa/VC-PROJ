@@ -49,13 +49,15 @@ def save_debug_overlay(output_path, image, score_info):
             cv2.rectangle(debug, (px - 4, py - 4), (px + 4, py + 4), (255, 0, 255), 1)
 
     draw_quad(debug, score_info["dot_quad"], (255, 255, 255), 2, "dot fit")
+    draw_quad(debug, score_info["ref_table_quad"], (0, 255, 255), 2, "gt table")
     draw_quad(debug, score_info["pred_carpet"], (0, 255, 0), 2, "pred carpet")
     draw_quad(debug, score_info["pred_table"], (255, 0, 0), 2, "pred table")
 
     lines = [
         f"Dots: {score_info['dot_count']}",
         f"Carpet sim: {score_info['carpet_score']:.3f}  ang: {score_info['carpet_mean_angle_deg']:.2f}  viol: {score_info['carpet_mean_violation_px']:.1f}",
-        f"Table sim:  {score_info['table_score']:.3f}  ang: {score_info['table_mean_angle_deg']:.2f}  viol: {score_info['table_mean_violation_px']:.1f}",
+        f"Table sim:  {score_info['table_score']:.3f}  ang: {score_info['table_mean_angle_deg']:.2f}  abs: {score_info['table_mean_distance_px']:.1f}  asym: {score_info['table_mean_weighted_distance_px']:.1f}",
+        f"Table ref: {score_info['table_reference_source']}  outside: {score_info['table_mean_outside_error_px']:.1f}  inside: {score_info['table_mean_inside_error_px']:.1f}",
         f"Overall: {score_info['overall_score']:.3f}",
     ]
     for i, text in enumerate(lines):

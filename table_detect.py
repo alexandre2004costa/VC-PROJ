@@ -125,7 +125,7 @@ DEFAULTS = {
     "border_expand": 30,
     "min_scan_scale": 15,   # x 0.01 -> 0.15
     "max_scan_scale": 150,  # x 0.01 -> 1.50
-    "n_samples": 200,
+    "n_samples": 20,
     "inlier_thresh": 2,
 
     # Table quad border-ratio parameters.
@@ -139,8 +139,41 @@ DEFAULTS = {
     "side_vertical_gain": 0,
     "side_skew_gain": 0,
 }
-#DEFAULTS.update({'felt_lower_h': 98, 'felt_lower_s': 114, 'felt_lower_v': 93, 'felt_upper_h': 136, 'felt_upper_s': 240, 'felt_upper_v': 251, 'felt_close_kernel': 15,
- #                 'felt_open_kernel': 7, 'contour_area_min_pct': 5.51, 'contour_area_max_pct': 66.32000000000001, 'contour_solidity_min': 70.97999999999999, 'contour_center_margin_pct': 28.509999999999998, 'contour_poly_epsilon_pct': 3.12, 'border_expand': 124, 'max_scan_scale': 2.85, 'min_scan_scale': 0.4, 'inlier_thresh': 7.54, 'front_bottom_end': 0.57, 'front_bottom_start': 2.5700000000000003, 'front_depth_gain': 1.16, 'front_lateral_gain': 0.97, 'front_left_end': 0.91, 'front_left_start': 1.9300000000000002, 'front_right_end': 1.1400000000000001, 'front_right_start': 0.68, 'front_skew_gain': 0.16000000000000014, 'front_top_end': 0.1, 'front_top_start': 0.65, 'front_vertical_gain': -1.05, 'side_bottom_end': 2.6, 'side_bottom_start': 2.41, 'side_depth_gain': -0.6, 'side_lateral_gain': -0.09999999999999987, 'side_left_end': 1.12, 'side_left_start': 0.7400000000000001, 'side_right_end': 1.3, 'side_right_start': 0.13, 'side_skew_gain': 0.27, 'side_top_end': 0.46, 'side_top_start': 1.99, 'side_vertical_gain': 0.1100000000000001})
+
+DEFAULTS.update({
+    "border_expand": 111,
+    "max_scan_scale": 98,
+    "min_scan_scale": 15,
+    "inlier_thresh": 3.9,
+
+    "front_bottom_end": 66,
+    "front_bottom_start": 37,
+    "front_depth_gain": -11,
+    "front_lateral_gain": -47,
+    "front_left_end": 41,
+    "front_left_start": 187,
+    "front_right_end": 196,
+    "front_right_start": 176,
+    "front_skew_gain": 97,
+    "front_top_end": 10,
+    "front_top_start": 5,
+    "front_vertical_gain": 10,
+
+    "side_bottom_end": 161,
+    "side_bottom_start": 265,
+    "side_depth_gain": -13,
+    "side_lateral_gain": 17,
+    "side_left_end": 94,
+    "side_left_start": 80,
+    "side_right_end": 136,
+    "side_right_start": 109,
+    "side_skew_gain": 5,
+    "side_top_end": 23,
+    "side_top_start": 14,
+    "side_vertical_gain": -70,
+})
+
+#  0.83783 Params = [border_expand: 105, max_scan_scale: 1.06, min_scan_scale: 0.13, inlier_thresh: 3.86, front_bottom_end: 0.51, front_bottom_start: 0.35, front_depth_gain: -0.3799999999999999, front_lateral_gain: -0.42999999999999994, front_left_end: 0.66, front_left_start: 1.82, front_right_end: 1.85, front_right_start: 1.83, front_skew_gain: 1.0000000000000002, front_top_end: 0.32, front_top_start: 0.05, front_vertical_gain: 0.28, side_bottom_end: 1.49, side_bottom_start: 1.5, side_depth_gain: -0.18999999999999995, side_lateral_gain: 0.15000000000000013, side_left_end: 0.9900000000000001, side_left_start: 0.78, side_right_end: 1.34, side_right_start: 1.1500000000000001, side_skew_gain: 0.020000000000000018, side_top_end: 0.24, side_top_start: 0.14, side_vertical_gain: -0.8499999999999999]
 
 # ══════════════════════════════════════════════════════════════════════════════
 # RANSAC line fitter
@@ -1156,7 +1189,11 @@ def print_table_eval_score(image_path, score_info):
         f"viol {score_info['carpet_mean_violation_px']:.1f}px)  "
         f"table={score_info['table_score']:.3f} "
         f"(ang {score_info['table_mean_angle_deg']:.2f} deg  "
-        f"viol {score_info['table_mean_violation_px']:.1f}px)  "
+        f"abs {score_info['table_mean_distance_px']:.1f}px  "
+        f"asym {score_info['table_mean_weighted_distance_px']:.1f}px  "
+        f"outside {score_info['table_mean_outside_error_px']:.1f}px  "
+        f"inside {score_info['table_mean_inside_error_px']:.1f}px  "
+        f"ref {score_info['table_reference_source']})  "
         f"overall={score_info['overall_score']:.3f}"
     )
 
@@ -1182,14 +1219,18 @@ def build_views(image, params, image_path=None, eval_context=None):
 
     dot_quad = None
     dot_centers = None
+    truth_table_quad = None
     if score_info is not None and "error" not in score_info:
         dot_quad = score_info.get("dot_quad")
         dot_centers = score_info.get("dot_centers")
+        truth_table_quad = score_info.get("ref_table_quad")
 
     def draw_quads(img, table_quad_override=None, include_dot_quad=False):
         table_to_draw = display_table_quad if table_quad_override is None else table_quad_override
         if include_dot_quad and dot_quad is not None:
             cv2.polylines(img, [dot_quad], True, (255, 255, 255), 2)
+        if truth_table_quad is not None:
+            cv2.polylines(img, [truth_table_quad], True, (0, 255, 0), 2)
         if table_to_draw is not None:
             cv2.polylines(img, [table_to_draw],  True, (255,   0,   0), 2)
         if carpet_quad is not None:
@@ -1221,14 +1262,14 @@ def build_views(image, params, image_path=None, eval_context=None):
             px, py = int(round(point[0])), int(round(point[1]))
             cv2.circle(result, (px, py), 7, (255, 0, 255), 2)
             cv2.circle(result, (px, py), 2, (255, 255, 255), -1)
-    put_text(result, "VIEW: RESULT  |  Magenta=dots  White=dots quad  Blue=table quad  Yellow=carpet quad", (10, 22))
+    put_text(result, "VIEW: RESULT  |  Magenta=dots  White=dots quad  Green=truth table  Blue=pred table  Yellow=carpet quad", (10, 22))
     put_text(result, status, (10, 44), scale=0.42, color=(200, 200, 200))
     put_text(result, "V=view  N/P=img  S=save  Q=quit  |  using current fixed params", (10, 64), scale=0.42)
 
     # ── MASK ───────────────────────────────────────────────────────────────────
     mask_bgr = cv2.cvtColor(mask, cv2.COLOR_GRAY2BGR)
     draw_quads(mask_bgr)
-    put_text(mask_bgr, "VIEW: MASK  |  white=felt detected  Blue=table  Yellow=carpet", (10, 22))
+    put_text(mask_bgr, "VIEW: MASK  |  white=felt detected  Green=truth table  Blue=pred table  Yellow=carpet", (10, 22))
     put_text(mask_bgr, status, (10, 44), scale=0.42, color=(200, 200, 200))
 
     # ── EDGES ──────────────────────────────────────────────────────────────────
@@ -1242,7 +1283,7 @@ def build_views(image, params, image_path=None, eval_context=None):
         cv2.fillPoly(ov2, [display_table_quad], (40, 40, 200))
         cv2.addWeighted(ov2, 0.15, edges, 0.85, 0, edges)
     draw_quads(edges)
-    put_text(edges, "VIEW: EDGES  |  carpet=brown fill  table=blue fill", (10, 22))
+    put_text(edges, "VIEW: EDGES  |  carpet=brown fill  pred table=blue fill  truth table=green line", (10, 22))
     put_text(edges, status, (10, 44), scale=0.42, color=(200, 200, 200))
 
     # ── SCAN DEBUG ─────────────────────────────────────────────────────────────
