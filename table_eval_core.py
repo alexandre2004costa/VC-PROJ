@@ -1,6 +1,8 @@
+import argparse
 import itertools
 import json
 import os
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -9,12 +11,14 @@ from split_images_by_view import classify_image_path, extract_view_features
 from table import order_points
 
 
-DEFAULT_COCO_PATH = "new/_annotations.coco.json"
+DEFAULT_COCO_PATH = "original/_annotations.coco.json"
+DEFAULT_IMAGES_DIR = str(Path(DEFAULT_COCO_PATH).parent)
 DOT_CATEGORY_NAME = "Dot"
 DOT_POSITION_RATIO = 0.50
+IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".bmp", ".webp")
 
 MIN_DOT_POINTS = 8
-MAX_PARALLEL_ANGLE_DEG = 90.0
+MAX_PARALLEL_ANGLE_DEG = 90
 DOT_FIT_REFINEMENT_ITERS = 3
 DOT_SIDE_UNIT_PATTERNS = (
     (2, 1, 2, 1),
@@ -952,3 +956,238 @@ def score_detected_carpet(
         "carpet_mean_violation_px": carpet_metrics["mean_violation_px"],
         "carpet_metrics": carpet_metrics,
     }
+
+
+def collect_image_paths(images_dir, limit=None):
+    images_path = Path(images_dir)
+    if not images_path.is_dir():
+        raise FileNotFoundError(f"Images directory not found: {images_dir}")
+
+    paths = sorted(
+        path
+        for path in images_path.iterdir()
+        if path.is_file() and path.suffix.lower() in IMAGE_EXTENSIONS
+    )
+    if limit is not None:
+        paths = paths[:limit]
+    return [str(path) for path in paths]
+
+
+def load_eval_params(params_json_path):
+    if params_json_path is None:
+        return {}
+
+    payload = json.loads(Path(params_json_path).read_text(encoding="utf-8"))
+    if isinstance(payload, dict) and isinstance(payload.get("best_params"), dict):
+        return payload["best_params"]
+    if isinstance(payload, dict):
+        return payload
+
+    raise ValueError(f"Unsupported params JSON format in {params_json_path}")
+
+
+def format_eval_status(prefix, index, total, image_name, detail):
+    return f"[{index}/{total}] {image_name}: {prefix} {detail}".rstrip()
+
+
+def evaluate_dataset(image_paths, images_by_key, annotations_by_image, detect_table_fn, params, summary_only=False):
+    total_images = len(image_paths)
+    summary = {
+        "total_images": total_images,
+        "annotated_images": 0,
+        "eligible_images": 0,
+        "evaluated_images": 0,
+        "skipped_missing_in_coco": 0,
+        "skipped_insufficient_dots": 0,
+        "failed_to_load": 0,
+        "detection_failures": 0,
+        "total_carpet_score": 0.0,
+        "total_table_score": 0.0,
+        "total_overall_score": 0.0,
+        "skipped": [],
+        "failures": [],
+        "results": [],
+    }
+
+    for index, image_path in enumerate(image_paths, start=1):
+        image_name = os.path.basename(image_path)
+        info, dot_centers = get_dot_centers_for_image(image_path, images_by_key, annotations_by_image)
+
+        if info is None:
+            summary["skipped_missing_in_coco"] += 1
+            reason = "image not found in COCO annotations"
+            summary["skipped"].append({"image": image_name, "reason": reason})
+            if not summary_only:
+                print(format_eval_status("SKIP", index, total_images, image_name, reason))
+            continue
+
+        summary["annotated_images"] += 1
+
+        dot_count = 0 if dot_centers is None else len(dot_centers)
+        if dot_centers is None or dot_count < MIN_DOT_POINTS:
+            reason = f"only {dot_count} dots (need >= {MIN_DOT_POINTS})"
+            summary["skipped_insufficient_dots"] += 1
+            summary["skipped"].append({"image": image_name, "reason": reason})
+            if not summary_only:
+                print(format_eval_status("SKIP", index, total_images, image_name, reason))
+            continue
+
+        summary["eligible_images"] += 1
+
+        image = cv2.imread(image_path)
+        if image is None:
+            reason = "failed to load image"
+            summary["failed_to_load"] += 1
+            summary["detection_failures"] += 1
+            summary["failures"].append({"image": image_name, "reason": reason})
+            if not summary_only:
+                print(format_eval_status("FAIL", index, total_images, image_name, reason))
+            continue
+
+        try:
+            pred_table, pred_carpet, _, _, scan_quad = detect_table_fn(image, params)
+            pred_table_for_eval = scan_quad if scan_quad is not None else pred_table
+            if pred_carpet is None:
+                raise ValueError("carpet detection returned no quad")
+            if pred_table_for_eval is None:
+                raise ValueError("table detection returned no quad")
+
+            score_info = score_detected_quads(
+                image_path=image_path,
+                pred_carpet=pred_carpet,
+                pred_table=pred_table_for_eval,
+                images_by_key=images_by_key,
+                annotations_by_image=annotations_by_image,
+            )
+        except Exception as exc:
+            reason = str(exc)
+            summary["detection_failures"] += 1
+            summary["failures"].append({"image": image_name, "reason": reason})
+            if not summary_only:
+                print(format_eval_status("FAIL", index, total_images, image_name, reason))
+            continue
+
+        carpet_score = float(score_info["carpet_score"])
+        table_score = float(score_info["table_score"])
+        overall_score = float(score_info["overall_score"])
+        summary["evaluated_images"] += 1
+        summary["total_carpet_score"] += carpet_score
+        summary["total_table_score"] += table_score
+        summary["total_overall_score"] += overall_score
+        summary["results"].append({
+            "image": image_name,
+            "dot_count": int(score_info["dot_count"]),
+            "carpet_score": carpet_score,
+            "table_score": table_score,
+            "overall_score": overall_score,
+        })
+
+        if not summary_only:
+            print(
+                format_eval_status(
+                    "OK",
+                    index,
+                    total_images,
+                    image_name,
+                    (
+                        f"dots={score_info['dot_count']}  "
+                        f"carpet={carpet_score:.3f}  "
+                        f"table={table_score:.3f}  "
+                        f"overall={overall_score:.3f}"
+                    ),
+                )
+            )
+
+    eligible_denom = float(summary["eligible_images"]) if summary["eligible_images"] else 1.0
+    success_denom = float(summary["evaluated_images"]) if summary["evaluated_images"] else 1.0
+
+    summary["success_rate"] = (
+        summary["evaluated_images"] / eligible_denom if summary["eligible_images"] else 0.0
+    )
+    summary["mean_carpet_all_eligible"] = summary["total_carpet_score"] / eligible_denom
+    summary["mean_table_all_eligible"] = summary["total_table_score"] / eligible_denom
+    summary["mean_overall_all_eligible"] = summary["total_overall_score"] / eligible_denom
+    summary["mean_carpet_success_only"] = summary["total_carpet_score"] / success_denom
+    summary["mean_table_success_only"] = summary["total_table_score"] / success_denom
+    summary["mean_overall_success_only"] = summary["total_overall_score"] / success_denom
+    return summary
+
+
+def print_eval_summary(summary):
+    print("\nDataset summary")
+    print(f"  total_images:              {summary['total_images']}")
+    print(f"  annotated_images:          {summary['annotated_images']}")
+    print(f"  eligible_images:           {summary['eligible_images']} (>= {MIN_DOT_POINTS} dots)")
+    print(f"  evaluated_images:          {summary['evaluated_images']}")
+    print(f"  skipped_missing_in_coco:   {summary['skipped_missing_in_coco']}")
+    print(f"  skipped_insufficient_dots: {summary['skipped_insufficient_dots']}")
+    print(f"  failed_to_load:            {summary['failed_to_load']}")
+    print(f"  detection_failures:        {summary['detection_failures']}")
+    print(f"  success_rate:              {summary['success_rate']:.3f}")
+
+    print("\nMean scores over all eligible images")
+    print("  detection failures count as 0.0 here")
+    print(f"  carpet:  {summary['mean_carpet_all_eligible']:.4f}")
+    print(f"  table:   {summary['mean_table_all_eligible']:.4f}")
+    print(f"  overall: {summary['mean_overall_all_eligible']:.4f}")
+
+    if summary["evaluated_images"]:
+        print("\nMean scores over successful evaluations only")
+        print(f"  carpet:  {summary['mean_carpet_success_only']:.4f}")
+        print(f"  table:   {summary['mean_table_success_only']:.4f}")
+        print(f"  overall: {summary['mean_overall_success_only']:.4f}")
+
+    if summary["failures"]:
+        print("\nFirst failures")
+        for failure in summary["failures"][:5]:
+            print(f"  {failure['image']}: {failure['reason']}")
+
+    if summary["skipped"]:
+        print("\nFirst skipped images")
+        for skipped in summary["skipped"][:5]:
+            print(f"  {skipped['image']}: {skipped['reason']}")
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(
+        description="Run table/carpet evaluation across a dataset and print per-image plus aggregate metrics."
+    )
+    parser.add_argument("--images-dir", default=DEFAULT_IMAGES_DIR)
+    parser.add_argument("--coco-json", default=DEFAULT_COCO_PATH)
+    parser.add_argument("--params-json", default=None, help="JSON file with detector params or Optuna best_params.")
+    parser.add_argument("--limit", type=int, default=None, help="Only evaluate the first N images.")
+    parser.add_argument("--summary-only", action="store_true", help="Skip per-image lines and print only the summary.")
+    return parser.parse_args()
+
+
+def main():
+    args = parse_args()
+
+    from table_detect import DEFAULTS as DETECT_DEFAULTS, detect_table
+
+    params = DETECT_DEFAULTS.copy()
+    params.update(load_eval_params(args.params_json))
+
+    images_by_key, annotations_by_image, _ = load_coco_annotations(args.coco_json)
+    image_paths = collect_image_paths(args.images_dir, limit=args.limit)
+    if not image_paths:
+        raise SystemExit(f"No images found in {args.images_dir}")
+
+    print(f"Loaded {len(image_paths)} image(s) from {args.images_dir}")
+    print(f"Using COCO annotations from {args.coco_json}")
+    if args.params_json is not None:
+        print(f"Loaded params from {args.params_json}")
+
+    summary = evaluate_dataset(
+        image_paths=image_paths,
+        images_by_key=images_by_key,
+        annotations_by_image=annotations_by_image,
+        detect_table_fn=detect_table,
+        params=params,
+        summary_only=args.summary_only,
+    )
+    print_eval_summary(summary)
+
+
+if __name__ == "__main__":
+    main()

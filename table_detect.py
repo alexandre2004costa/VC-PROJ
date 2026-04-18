@@ -2,7 +2,8 @@
 test_detect_table.py
 ────────────────────
 Standalone tester for the detect_table + detect_table_edges pipeline.
-Features a live trackbar panel so every parameter can be tuned in real time.
+Shows the image GUI and uses the current DEFAULTS values directly, without
+opening the old parameter trackbar window.
 
 Controls:
   V        — cycle view  (RESULT → MASK → EDGES → SCAN DEBUG → WARP)
@@ -10,13 +11,6 @@ Controls:
   P / ←    — previous image
   S        — save current view as PNG
   Q / Esc  — quit
-
-Trackbars (live, no key needed):
-  border_expand   — fallback fixed expansion when scan fails
-  min_scan_scale  — skip hits too close to the carpet edge
-  max_scan_scale  — how far outward each ray travels
-  n_samples       — number of rays cast per edge
-  inlier_thresh   — RANSAC: how close a hit must be to the winning offset
 
 Usage:
   python test_detect_table.py                     # uses current directory
@@ -58,9 +52,22 @@ DEFAULTS = dict(
     contour_center_margin_pct = 19,
     contour_poly_epsilon_pct = 4,
 )
+
 DEFAULTS.update({
-    'felt_lower_h': 98, 'felt_lower_s': 114, 'felt_lower_v': 97, 'felt_upper_h': 117, 'felt_upper_s': 247, 'felt_upper_v': 253, 'felt_close_kernel': 5, 'felt_open_kernel': 13, 'contour_area_min_pct': 7, 'contour_area_max_pct': 77, 'contour_solidity_min': 74, 'contour_center_margin_pct': 10, 'contour_poly_epsilon_pct': 2
-})
+    "contour_area_max_pct": 68.15,
+    "contour_area_min_pct": 5.39,
+    "contour_center_margin_pct": 29.52,
+    "contour_poly_epsilon_pct": 2.5,
+    "contour_solidity_min": 71.27,
+    "felt_close_kernel": 15,
+    "felt_lower_h": 98,
+    "felt_lower_s": 105,
+    "felt_lower_v": 110,
+    "felt_open_kernel": 11,
+    "felt_upper_h": 138,
+    "felt_upper_s": 236,
+    "felt_upper_v": 245})
+
 
 #Params = [felt_lower_h: 84, felt_lower_s: 64, felt_lower_v: 100, felt_upper_h: 138, felt_upper_s: 235, felt_upper_v: 255, felt_close_kernel: 3, felt_open_kernel: 15, contour_area_min_pct: 6, contour_area_max_pct: 79, contour_solidity_min: 44, contour_center_margin_pct: 19, contour_poly_epsilon_pct: 4]
 WINDOW      = "detect_table_tester"
@@ -77,6 +84,8 @@ RAY_OVERRIDE_MIN_EXTRA_RATIO = 0.10
 RAY_OVERRIDE_MIN_EXTRA_COUNT = 2
 RAY_OVERRIDE_MEAN_DIST_MARGIN = 0.35
 BAND_GUARD_PX = 1.0
+CONTOUR_QUAD_FILL_RATIO_MIN = 0.95
+CONTOUR_REFINED_TO_GUIDE_AREA_RATIO_MAX = 1.12
 
 # ── Physical table constants (standard 9-ft pool table) ───────────────────────
 # All measurements in mm. Adjust if you're shooting a different table size.
@@ -839,6 +848,7 @@ def contour_to_quad(contour, params=None):
     # This acts like a rubber band, completely ignoring the inward dips of the pockets.
     hull = cv2.convexHull(contour)
     hull_pts = hull.reshape(-1, 2).astype(np.float32)
+    contour_area = cv2.contourArea(contour)
 
     peri = cv2.arcLength(hull, True)
     params = params or DEFAULTS
@@ -846,10 +856,10 @@ def contour_to_quad(contour, params=None):
     approx = cv2.approxPolyDP(hull, epsilon_ratio * peri, True)
 
     if len(approx) == 4:
-        guide = approx.reshape(4, 2)
+        guide = order_points(approx.reshape(4, 2)).astype(np.float32)
     else:
         rect = cv2.minAreaRect(hull)
-        guide = cv2.boxPoints(rect)
+        guide = order_points(cv2.boxPoints(rect)).astype(np.float32)
 
     # Group ONLY the outer hull points to their closest guide segment
     sides = [[], [], [], []]
@@ -901,7 +911,26 @@ def contour_to_quad(contour, params=None):
         t = (diff[0] * d2[1] - diff[1] * d2[0]) / cross
         corners.append(p1 + t * d1)
 
-    return np.int32(corners).reshape(-1, 1, 2)
+    refined_quad = order_points(np.array(corners, dtype=np.float32)).astype(np.float32)
+    guide_area = cv2.contourArea(guide.astype(np.int32))
+    refined_area = cv2.contourArea(refined_quad.astype(np.int32))
+    if refined_area <= 1.0:
+        return np.int32(guide).reshape(-1, 1, 2)
+
+    contour_fill_ratio = float(contour_area / refined_area)
+    refined_to_guide_area_ratio = (
+        float(refined_area / guide_area) if guide_area > 1.0 else 1.0
+    )
+    # When the line-refined quad expands far beyond the felt contour, it tends
+    # to create the low-score failure cases on hard perspective views. In those
+    # cases, the direct 4-corner hull approximation is usually more faithful.
+    if len(approx) == 4 and (
+        contour_fill_ratio < CONTOUR_QUAD_FILL_RATIO_MIN
+        or refined_to_guide_area_ratio > CONTOUR_REFINED_TO_GUIDE_AREA_RATIO_MAX
+    ):
+        return np.int32(guide).reshape(-1, 1, 2)
+
+    return np.int32(refined_quad).reshape(-1, 1, 2)
 
 
 def detect_carpet_quad(image, params):
@@ -1119,7 +1148,7 @@ def build_views(image, params, image_path=None, eval_context=None):
             cv2.circle(result, (px, py), 2, (255, 255, 255), -1)
     put_text(result, "VIEW: RESULT  |  Magenta=dots  White=dots quad  Blue=table quad  Yellow=carpet quad", (10, 22))
     put_text(result, status, (10, 44), scale=0.42, color=(200, 200, 200))
-    put_text(result, "V=view  N/P=img  S=save  Q=quit  |  tune via trackbar window", (10, 64), scale=0.42)
+    put_text(result, "V=view  N/P=img  S=save  Q=quit  |  using current fixed params", (10, 64), scale=0.42)
 
     # ── MASK ───────────────────────────────────────────────────────────────────
     mask_bgr = cv2.cvtColor(mask, cv2.COLOR_GRAY2BGR)
@@ -1198,6 +1227,12 @@ def build_views(image, params, image_path=None, eval_context=None):
         put_text(warp_view, "Ordered by view-aware rules from front / side / top_down", (10, 44), scale=0.42, color=(210, 210, 210))
 
     return (result, mask_bgr, edges, scan_dbg, warp_view), score_info
+
+
+def print_active_params(params):
+    print("Using fixed params:")
+    for key in sorted(params):
+        print(f"  {key}: {params[key]}")
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -1291,9 +1326,11 @@ def main():
         print("No images found. Pass a folder or filenames as arguments.")
         sys.exit(1)
 
+    params = DEFAULTS.copy()
     print(f"Found {len(image_paths)} image(s).")
-    print("Tune all parameters live in the 'controls' window.")
+    print("Using the main viewer window only. The controls window is disabled.")
     print("Keys: V=cycle view  N/P=next/prev  S=save  Q=quit")
+    print_active_params(params)
 
     eval_context = None
     if os.path.isfile(TABLE_EVAL_COCO_PATH):
@@ -1311,27 +1348,21 @@ def main():
 
     cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
     cv2.resizeWindow(WINDOW, 1280, 720)
-    create_controls()
 
     img_idx     = 0
     view_idx    = 0
     views       = None
-    last_params = None
     image       = cv2.imread(image_paths[0])
     pending_score_print = True
 
     while True:
-        params = read_params()
-
-        # Rebuild whenever params change (trackbar moved) or image changed
-        if params != last_params:
+        if views is None:
             views, score_info = build_views(
                 image,
                 params,
                 image_path=image_paths[img_idx],
                 eval_context=eval_context,
             )
-            last_params = params.copy()
             if pending_score_print:
                 print_table_eval_score(image_paths[img_idx], score_info)
                 pending_score_print = False
@@ -1353,14 +1384,14 @@ def main():
         elif key in (ord('n'), 83):
             img_idx     = (img_idx + 1) % len(image_paths)
             image       = cv2.imread(image_paths[img_idx])
-            last_params = None
+            views       = None
             pending_score_print = True
             print(f"[{img_idx+1}/{len(image_paths)}] {os.path.basename(image_paths[img_idx])}")
 
         elif key in (ord('p'), 81):
             img_idx     = (img_idx - 1) % len(image_paths)
             image       = cv2.imread(image_paths[img_idx])
-            last_params = None
+            views       = None
             pending_score_print = True
             print(f"[{img_idx+1}/{len(image_paths)}] {os.path.basename(image_paths[img_idx])}")
 

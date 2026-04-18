@@ -17,12 +17,31 @@ from table_eval_core import (
 
 
 IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".bmp", ".webp")
-DEFAULT_IMAGES_DIR = "development_set" if Path("development_set").is_dir() else "new"
+DEFAULT_IMAGES_DIR = "original" if Path("original").is_dir() else "new"
 DEFAULT_STUDY_NAME = "carpet_detection_quality"
 DEFAULT_STORAGE = "sqlite:///carpet_detection_quality.db"
 DEFAULT_BEST_PARAMS_OUT = "output/best_carpet_detection_params.json"
 DEFAULT_SCORE_CAP = 0.99
-DEFAULT_LOW_SCORE_GAMMA = 3.0
+DEFAULT_LOW_SCORE_GAMMA = 5.0
+DEFAULT_MIN_CARPET_SCORE = None
+DEFAULT_MIN_CARPET_SCORE_START = 0.30
+DEFAULT_MIN_CARPET_SCORE_END = 0.50
+DEFAULT_MIN_CARPET_SCORE_RAMP_TRIALS = 100
+TUNED_PARAM_NAMES = (
+    "felt_lower_h",
+    "felt_lower_s",
+    "felt_lower_v",
+    "felt_upper_h",
+    "felt_upper_s",
+    "felt_upper_v",
+    "felt_close_kernel",
+    "felt_open_kernel",
+    "contour_area_min_pct",
+    "contour_area_max_pct",
+    "contour_solidity_min",
+    "contour_center_margin_pct",
+    "contour_poly_epsilon_pct",
+)
 
 
 def parse_args():
@@ -52,6 +71,30 @@ def parse_args():
         type=float,
         default=DEFAULT_LOW_SCORE_GAMMA,
         help="Exponent applied below the cap; values >1 penalize low scores more strongly.",
+    )
+    parser.add_argument(
+        "--min-carpet-score",
+        type=float,
+        default=DEFAULT_MIN_CARPET_SCORE,
+        help="Optional fixed hard-prune threshold. If omitted, use the scheduled ramp below.",
+    )
+    parser.add_argument(
+        "--min-carpet-score-start",
+        type=float,
+        default=DEFAULT_MIN_CARPET_SCORE_START,
+        help="Starting hard-prune threshold for early trials when using the schedule.",
+    )
+    parser.add_argument(
+        "--min-carpet-score-end",
+        type=float,
+        default=DEFAULT_MIN_CARPET_SCORE_END,
+        help="Final hard-prune threshold reached after the ramp period.",
+    )
+    parser.add_argument(
+        "--min-carpet-score-ramp-trials",
+        type=int,
+        default=DEFAULT_MIN_CARPET_SCORE_RAMP_TRIALS,
+        help="Number of trials over which the hard-prune threshold ramps up.",
     )
     return parser.parse_args()
 
@@ -122,6 +165,29 @@ def suggest_carpet_params(trial):
     return params
 
 
+def build_seed_params():
+    return {name: DEFAULTS[name] for name in TUNED_PARAM_NAMES}
+
+
+def study_has_matching_params(study, target_params):
+    for existing_trial in study.trials:
+        if not existing_trial.params:
+            continue
+        if all(existing_trial.params.get(name) == value for name, value in target_params.items()):
+            return True
+    return False
+
+
+def scheduled_min_carpet_score(trial_number, start_score, end_score, ramp_trials):
+    start_score = float(start_score)
+    end_score = float(end_score)
+    if ramp_trials <= 1:
+        return end_score
+
+    alpha = min(max(int(trial_number), 0) / float(ramp_trials - 1), 1.0)
+    return float(start_score + alpha * (end_score - start_score))
+
+
 def adjusted_carpet_objective_score(score, score_cap, low_score_gamma):
     capped = min(float(score), float(score_cap))
     if score_cap <= 0.0:
@@ -137,6 +203,7 @@ def evaluate_carpet_params(
     annotations_by_image,
     score_cap,
     low_score_gamma,
+    min_carpet_score,
     trial=None,
 ):
     total_images = len(dataset)
@@ -172,8 +239,21 @@ def evaluate_carpet_params(
                 score_cap=score_cap,
                 low_score_gamma=low_score_gamma,
             )
+            if (
+                trial is not None
+                and min_carpet_score is not None
+                and min_carpet_score >= 0.0
+                and carpet_score < min_carpet_score
+            ):
+                trial.set_user_attr("pruned_image", record["name"])
+                trial.set_user_attr("pruned_carpet_score", carpet_score)
+                raise optuna.TrialPruned(
+                    f"{record['name']} carpet_score={carpet_score:.4f} < {min_carpet_score:.4f}"
+                )
             if carpet_score >= score_cap:
                 capped_image_count += 1
+        except optuna.TrialPruned:
+            raise
         except Exception as exc:
             failures += 1
             if first_error is None:
@@ -206,6 +286,10 @@ def save_best_summary(output_path, args, dataset, skipped, best_params, best_tri
         "coco_json": args.coco_json,
         "score_cap": args.score_cap,
         "low_score_gamma": args.low_score_gamma,
+        "min_carpet_score": args.min_carpet_score,
+        "min_carpet_score_start": args.min_carpet_score_start,
+        "min_carpet_score_end": args.min_carpet_score_end,
+        "min_carpet_score_ramp_trials": args.min_carpet_score_ramp_trials,
         "eligible_images": len(dataset),
         "skipped_images": skipped,
         "best_value": best_trial.value,
@@ -238,6 +322,14 @@ def main():
         f"Objective: cap per-image carpet scores at {args.score_cap:.3f} "
         f"and penalize lower scores with gamma={args.low_score_gamma:.2f}"
     )
+    if args.min_carpet_score is not None:
+        print(f"Hard prune: fixed threshold at {args.min_carpet_score:.3f}")
+    else:
+        print(
+            "Hard prune schedule: "
+            f"{args.min_carpet_score_start:.3f} -> {args.min_carpet_score_end:.3f} "
+            f"over {args.min_carpet_score_ramp_trials} trials"
+        )
     if skipped:
         print(f"Skipped {len(skipped)} images without usable dot annotations or image data")
 
@@ -255,8 +347,24 @@ def main():
         pruner=pruner,
     )
 
+    seed_params = build_seed_params()
+    if not study_has_matching_params(study, seed_params):
+        study.enqueue_trial(seed_params)
+        print("Seeded one trial with current table_detect.DEFAULTS values")
+
     def objective(trial):
         params = suggest_carpet_params(trial)
+        active_min_carpet_score = (
+            float(args.min_carpet_score)
+            if args.min_carpet_score is not None
+            else scheduled_min_carpet_score(
+                trial.number,
+                start_score=args.min_carpet_score_start,
+                end_score=args.min_carpet_score_end,
+                ramp_trials=args.min_carpet_score_ramp_trials,
+            )
+        )
+        trial.set_user_attr("active_min_carpet_score", active_min_carpet_score)
         metrics = evaluate_carpet_params(
             params=params,
             dataset=dataset,
@@ -264,6 +372,7 @@ def main():
             annotations_by_image=annotations_by_image,
             score_cap=args.score_cap,
             low_score_gamma=args.low_score_gamma,
+            min_carpet_score=active_min_carpet_score,
             trial=trial,
         )
         trial.set_user_attr("mean_carpet", metrics["mean_carpet"])
@@ -276,6 +385,12 @@ def main():
         return metrics["mean_adjusted_carpet"]
 
     study.optimize(objective, n_trials=args.n_trials, timeout=args.timeout, n_jobs=1)
+
+    complete_trials = [trial for trial in study.trials if trial.state == optuna.trial.TrialState.COMPLETE]
+    if not complete_trials:
+        print("\nNo completed trials were found.")
+        print("All trials were pruned or failed before finishing the full dataset.")
+        return
 
     best_trial = study.best_trial
     best_params = DEFAULTS.copy()
