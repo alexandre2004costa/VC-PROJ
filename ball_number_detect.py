@@ -204,6 +204,8 @@ CUE_GUARD_BRIGHT_RATIO = 0.70
 SOLID_STRIPED_DISAGREE_SCORE = 0.04
 SOLID_STRIPED_OVERRIDE_CONFIDENCE = 0.50
 SOLID_STRIPED_OVERRIDE_SCORE = 0.20
+IDEAL_HIST_STD_DEV = 27.205580956104885
+RED_MAROON_VALUE_SPLIT = 116.66857930160546
 UNIQUE_NUMBER_MIN_SCORE = 0.00
 UNIQUE_NUMBER_ASSIGN_BONUS = 0.02
 GEOMETRY_AREA_LOG_SIGMA = 0.55
@@ -399,7 +401,7 @@ def create_ideal_hist(target_hue):
     ideal = np.zeros((180, 1), dtype=np.float32)
     for i in range(180):
         dist = min(abs(i - target_hue), 180 - abs(i - target_hue))
-        ideal[i] = math.exp(- (dist ** 2) / (2 * (10.0 ** 2))) # Desvio Padrão = 10 para abranger tons adjacentes
+        ideal[i] = math.exp(- (dist ** 2) / (2 * (IDEAL_HIST_STD_DEV ** 2)))
     cv2.normalize(ideal, ideal, alpha=0, beta=1, norm_type=cv2.NORM_MINMAX)
     return ideal
 
@@ -490,11 +492,12 @@ def score_ball_color_candidates(features):
 
             score = HIST_CORREL_WEIGHT * corr_score + HIST_INTERSECT_WEIGHT * inter_score
 
-        # O vermelho e o bordô (maroon) são parecidos no Matiz, diferenciamos pela Luminosidade (Value)
+        # O vermelho e o bordô (maroon) são parecidos no Matiz, diferenciamos pela Luminosidade (Value).
+        # Usamos o split otimizado em vez de limiares fixos.
         if color == "red":
-            score *= clamp01(0.60 + 0.40 * clamp01((value - 90.0) / 60.0))
+            score *= clamp01(0.60 + 0.40 * clamp01((value - RED_MAROON_VALUE_SPLIT) / 60.0))
         elif color == "maroon":
-            score *= clamp01(0.60 + 0.40 * clamp01((120.0 - value) / 60.0))
+            score *= clamp01(0.60 + 0.40 * clamp01((RED_MAROON_VALUE_SPLIT - value) / 60.0))
 
         scores[color] = float(score)
 
