@@ -125,7 +125,7 @@ DEFAULTS = {
     "border_expand": 30,
     "min_scan_scale": 15,   # x 0.01 -> 0.15
     "max_scan_scale": 150,  # x 0.01 -> 1.50
-    "n_samples": 20,
+    "n_samples": 200,
     "inlier_thresh": 2,
 
     # Table quad border-ratio parameters.
@@ -139,6 +139,7 @@ DEFAULTS = {
     "side_vertical_gain": 0,
     "side_skew_gain": 0,
 }
+#DEFAULTS.update({ "felt_lower_h": 97, "felt_lower_s": 77, "felt_lower_v": 89, "felt_upper_h": 138, "felt_upper_s": 243, "felt_upper_v": 248, "felt_close_kernel": 13, "felt_open_kernel": 7, "contour_area_min_pct": 3.19, "contour_area_max_pct": 69.37, "contour_solidity_min": 72.08999999999999, "contour_center_margin_pct": 25.950000000000003, "contour_poly_epsilon_pct": 2.4000000000000004, "border_expand": 145, "max_scan_scale": 63, "min_scan_scale": 29, "inlier_thresh": 6, "front_bottom_end": 80, "front_bottom_start": 95, "front_depth_gain": 93, "front_lateral_gain": 43, "front_left_end": 157, "front_left_start": 199, "front_right_end": 156, "front_right_start": 115, "front_skew_gain": -67, "front_top_end": 222, "front_top_start": 204, "front_vertical_gain": -64, "side_bottom_end": 151, "side_bottom_start": 135, "side_depth_gain": -55, "side_lateral_gain": -41, "side_left_end":151, "side_left_start": 258, "side_right_end": 144, "side_right_start": 160, "side_skew_gain": -2, "side_top_end": 132, "side_top_start": 133, "side_vertical_gain": -70})
 
 # ══════════════════════════════════════════════════════════════════════════════
 # RANSAC line fitter
@@ -1157,7 +1158,7 @@ def build_views(image, params, image_path=None, eval_context=None):
             score_info = score_detected_quads(
                 image_path=image_path,
                 pred_carpet=carpet_quad,
-                pred_table=scan_quad,
+                pred_table=display_table_quad,
                 images_by_key=eval_context["images_by_key"],
                 annotations_by_image=eval_context["annotations_by_image"],
             )

@@ -16,6 +16,10 @@ DEFAULT_IMAGES_DIR = str(Path(DEFAULT_COCO_PATH).parent)
 DOT_CATEGORY_NAME = "Dot"
 DOT_POSITION_RATIO = 0.50
 IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".bmp", ".webp")
+TABLE_REAL = {
+    "long": {"carpet": 2540, "total": 2946},
+    "short": {"carpet": 1270, "total": 1676},
+}
 
 MIN_DOT_POINTS = 8
 MAX_PARALLEL_ANGLE_DEG = 90
@@ -34,6 +38,7 @@ DOT_LINE_FIT_MIN_GROUP_SIZE = 2
 DOT_LINE_FIT_REFINE_ITERS = 3
 DOT_LINE_FIT_COUNT_WEIGHT = 2.0
 DOT_QUAD_MIN_AREA_PX = 1000.0
+PERSPECTIVE_TOP_EDGE_WEIGHT = 2.0
 
 
 def load_coco_annotations(coco_json_path):
@@ -764,7 +769,7 @@ def dot_side_scales(dot_quad, dot_groups):
     return [max(scale, 1.0) for scale in scales]
 
 
-def quad_quality(pred_quad, gt_quad, expected_relation, reference_scales=None):
+def quad_quality(pred_quad, gt_quad, expected_relation, reference_scales=None, edge_weights=None):
     pred_pts, pred_edges = quad_edge_geometry(pred_quad)
     gt_pts, gt_edges = quad_edge_geometry(gt_quad)
 
@@ -823,13 +828,16 @@ def quad_quality(pred_quad, gt_quad, expected_relation, reference_scales=None):
         edge_violation_px.append(violation)
 
     edge_scores = [
-        parallel * relation
-        for parallel, relation in zip(
+        parallel * relation * distance
+        for parallel, relation, distance in zip(
             edge_parallel_scores,
             edge_relation_scores,
+            edge_distance_scores,
         )
     ]
-    score = float(np.mean(edge_scores))
+    if edge_weights is None:
+        edge_weights = [1.0] * len(edge_scores)
+    score = float(np.average(edge_scores, weights=edge_weights))
     mean_angle_deg = float(np.mean(edge_angles_deg))
     mean_distance_px = float(np.mean(edge_distances_px))
     mean_violation_px = float(np.mean(edge_violation_px))
@@ -872,6 +880,10 @@ def score_detected_quads(
         raise ValueError("Failed to fit a quadrilateral from dot annotations")
 
     reference_scales = dot_side_scales(dot_quad, dot_groups)
+    _, ref_table_quad = build_reference_quads_from_dot_quad(dot_quad, TABLE_REAL)
+    table_edge_weights = [1.0, 1.0, 1.0, 1.0]
+    if dot_view in ("front", "side"):
+        table_edge_weights[0] = PERSPECTIVE_TOP_EDGE_WEIGHT
 
     carpet_metrics = quad_quality(
         pred_carpet,
@@ -881,9 +893,10 @@ def score_detected_quads(
     )
     table_metrics = quad_quality(
         pred_table,
-        dot_quad,
-        expected_relation="outside",
+        ref_table_quad,
+        expected_relation="match",
         reference_scales=reference_scales,
+        edge_weights=table_edge_weights,
     )
     overall_score = 0.5 * (carpet_metrics["score"] + table_metrics["score"])
 
@@ -894,6 +907,7 @@ def score_detected_quads(
         "dot_groups": dot_groups,
         "dot_view": dot_view,
         "dot_quad": dot_quad,
+        "ref_table_quad": ref_table_quad,
         "pred_carpet": pred_carpet,
         "pred_table": pred_table,
         "carpet_score": carpet_metrics["score"],
@@ -1178,6 +1192,9 @@ def main():
     if args.params_json is not None:
         print(f"Loaded params from {args.params_json}")
 
+    print("Using fixed params:")
+    for key in sorted(params):
+        print(f"  {key}: {params[key]}")
     summary = evaluate_dataset(
         image_paths=image_paths,
         images_by_key=images_by_key,

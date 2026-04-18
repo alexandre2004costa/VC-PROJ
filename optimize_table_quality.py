@@ -30,7 +30,7 @@ DEFAULT_STORAGE = "sqlite:///table_quality_optuna.db"
 DEFAULT_BEST_PARAMS_OUT = "output/best_table_quality_params.json"
 DEFAULT_TARGET_SCORE = "table"
 DEFAULT_SCORE_CAP = 0.99
-DEFAULT_LOW_SCORE_GAMMA = 10.0
+DEFAULT_LOW_SCORE_GAMMA = 5.0
 DEFAULT_MIN_TABLE_SCORE = 0.50
 RATIO_PARAM_PAD = 120
 CARPET_INT_PAD = {
@@ -51,6 +51,8 @@ CARPET_FLOAT_PAD = {
     "contour_poly_epsilon_pct": 0.8,
 }
 FLOAT_STEP = 0.01
+MIN_SCAN_SCALE_BOUNDS = (5, 100)
+MAX_SCAN_SCALE_BOUNDS = (40, 300)
 
 
 def parse_args():
@@ -278,25 +280,36 @@ def suggest_params(trial):
     )
 
     params["border_expand"] = trial.suggest_int("border_expand", 5, 150)
-    params["max_scan_scale"] = trial.suggest_int("max_scan_scale", 40, 300)
-    params["min_scan_scale"] = trial.suggest_int(
+    params["max_scan_scale"] = trial.suggest_float(
+        "max_scan_scale",
+        MAX_SCAN_SCALE_BOUNDS[0] / 100.0,
+        MAX_SCAN_SCALE_BOUNDS[1] / 100.0,
+        step=FLOAT_STEP,
+    ) * 100.0
+    params["min_scan_scale"] = trial.suggest_float(
         "min_scan_scale",
-        5,
-        min(100, params["max_scan_scale"] - 5),
-    )
-    params["n_samples"] = 20
-    params["inlier_thresh"] = trial.suggest_int("inlier_thresh", 1, 12)
+        MIN_SCAN_SCALE_BOUNDS[0] / 100.0,
+        MIN_SCAN_SCALE_BOUNDS[1] / 100.0,
+        step=FLOAT_STEP,
+    ) * 100.0
+    params["n_samples"] = 100
+    params["inlier_thresh"] = trial.suggest_float("inlier_thresh", 1.0, 12.0, step=FLOAT_STEP)
 
     for key in sorted(DEFAULTS):
         if not key.startswith(("front_", "side_")):
             continue
         default_value = DEFAULTS[key]
         if key.endswith("_gain"):
-            params[key] = trial.suggest_int(key, -RATIO_PARAM_PAD, RATIO_PARAM_PAD)
+            params[key] = trial.suggest_float(
+                key,
+                -RATIO_PARAM_PAD / RATIO_TRACKBAR_SCALE,
+                RATIO_PARAM_PAD / RATIO_TRACKBAR_SCALE,
+                step=FLOAT_STEP,
+            ) * RATIO_TRACKBAR_SCALE
         else:
-            low = max(5, default_value - RATIO_PARAM_PAD)
-            high = min(400, default_value + RATIO_PARAM_PAD)
-            params[key] = trial.suggest_int(key, low, high)
+            low = max(5, default_value - RATIO_PARAM_PAD) / RATIO_TRACKBAR_SCALE
+            high = min(400, default_value + RATIO_PARAM_PAD) / RATIO_TRACKBAR_SCALE
+            params[key] = trial.suggest_float(key, low, high, step=FLOAT_STEP) * RATIO_TRACKBAR_SCALE
 
     if params["felt_upper_h"] <= params["felt_lower_h"]:
         params["felt_upper_h"] = min(179, params["felt_lower_h"] + 1)
@@ -306,6 +319,10 @@ def suggest_params(trial):
         params["felt_upper_v"] = min(255, params["felt_lower_v"] + 1)
     if params["contour_area_max_pct"] <= params["contour_area_min_pct"]:
         params["contour_area_max_pct"] = min(99.99, params["contour_area_min_pct"] + 0.01)
+    if params["min_scan_scale"] >= params["max_scan_scale"]:
+        mid = 0.5 * (params["min_scan_scale"] + params["max_scan_scale"])
+        params["min_scan_scale"] = max(MIN_SCAN_SCALE_BOUNDS[0], mid - 2.5)
+        params["max_scan_scale"] = min(MAX_SCAN_SCALE_BOUNDS[1], mid + 2.5)
 
     return params
 
@@ -465,9 +482,9 @@ def humanize_params(params):
     human = {}
     for key, value in params.items():
         if key in ("min_scan_scale", "max_scan_scale"):
-            human[key] = value / 100.0
+            human[key] = float(value) / 100.0
         elif key.startswith(("front_", "side_")):
-            human[key] = value / RATIO_TRACKBAR_SCALE
+            human[key] = float(value) / RATIO_TRACKBAR_SCALE
         else:
             human[key] = value
     return human
@@ -586,7 +603,11 @@ def main():
     if skipped:
         print(f"Skipped {len(skipped)} images without usable dot annotations or image data")
 
-    sampler = optuna.samplers.TPESampler(seed=args.seed, multivariate=True)
+    sampler = optuna.samplers.TPESampler(
+        seed=args.seed,
+        multivariate=False,
+        warn_independent_sampling=False,
+    )
     pruner = optuna.pruners.MedianPruner(
         n_startup_trials=max(0, args.pruner_startup_trials),
         n_warmup_steps=max(0, args.pruner_warmup_images),
