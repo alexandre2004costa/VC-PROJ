@@ -24,12 +24,33 @@ from table_evaluation import save_debug_overlay
 
 
 IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".bmp", ".webp")
-DEFAULT_IMAGES_DIR = "development_set" if Path("development_set").is_dir() else "new"
+DEFAULT_IMAGES_DIR = "original" if Path("original").is_dir() else "new"
 DEFAULT_STUDY_NAME = "table_overall_quality"
 DEFAULT_STORAGE = "sqlite:///table_quality_optuna.db"
 DEFAULT_BEST_PARAMS_OUT = "output/best_table_quality_params.json"
-DEFAULT_TARGET_SCORE = "overall"
+DEFAULT_TARGET_SCORE = "table"
+DEFAULT_SCORE_CAP = 0.99
+DEFAULT_LOW_SCORE_GAMMA = 10.0
+DEFAULT_MIN_TABLE_SCORE = 0.50
 RATIO_PARAM_PAD = 120
+CARPET_INT_PAD = {
+    "felt_lower_h": 8,
+    "felt_lower_s": 20,
+    "felt_lower_v": 20,
+    "felt_upper_h": 4,
+    "felt_upper_s": 12,
+    "felt_upper_v": 12,
+    "felt_close_kernel": 4,
+    "felt_open_kernel": 4,
+}
+CARPET_FLOAT_PAD = {
+    "contour_area_min_pct": 1.5,
+    "contour_area_max_pct": 4.0,
+    "contour_solidity_min": 6.0,
+    "contour_center_margin_pct": 6.0,
+    "contour_poly_epsilon_pct": 0.8,
+}
+FLOAT_STEP = 0.01
 
 
 def parse_args():
@@ -79,6 +100,24 @@ def parse_args():
         choices=("carpet", "table", "overall"),
         default=DEFAULT_TARGET_SCORE,
         help="Which mean metric Optuna should maximize.",
+    )
+    parser.add_argument(
+        "--score-cap",
+        type=float,
+        default=DEFAULT_SCORE_CAP,
+        help="Per-image target scores above this cap stop contributing additional reward.",
+    )
+    parser.add_argument(
+        "--low-score-gamma",
+        type=float,
+        default=DEFAULT_LOW_SCORE_GAMMA,
+        help="Exponent applied below the cap; values >1 penalize low scores more strongly.",
+    )
+    parser.add_argument(
+        "--min-table-score",
+        type=float,
+        default=DEFAULT_MIN_TABLE_SCORE,
+        help="Hard-prune threshold for per-image table score when optimizing table quality.",
     )
     return parser.parse_args()
 
@@ -131,8 +170,112 @@ def load_dataset(images_dir, images_by_key, annotations_by_image, limit=None, ca
     return records, skipped
 
 
+def stepped_float_bounds(center, pad, lower_limit=0.01, upper_limit=99.99, step=FLOAT_STEP):
+    scale = int(round(1.0 / step))
+    low = max(lower_limit, float(center) - float(pad))
+    high = min(upper_limit, float(center) + float(pad))
+    low_i = int(np.ceil(low * scale - 1e-9))
+    high_i = int(np.floor(high * scale + 1e-9))
+    if high_i <= low_i:
+        high_i = low_i + 1
+    return low_i / scale, high_i / scale
+
+
 def suggest_params(trial):
     params = DEFAULTS.copy()
+
+    params["felt_lower_h"] = trial.suggest_int(
+        "felt_lower_h",
+        max(0, DEFAULTS["felt_lower_h"] - CARPET_INT_PAD["felt_lower_h"]),
+        min(179, DEFAULTS["felt_lower_h"] + CARPET_INT_PAD["felt_lower_h"]),
+    )
+    params["felt_lower_s"] = trial.suggest_int(
+        "felt_lower_s",
+        max(0, DEFAULTS["felt_lower_s"] - CARPET_INT_PAD["felt_lower_s"]),
+        min(255, DEFAULTS["felt_lower_s"] + CARPET_INT_PAD["felt_lower_s"]),
+    )
+    params["felt_lower_v"] = trial.suggest_int(
+        "felt_lower_v",
+        max(0, DEFAULTS["felt_lower_v"] - CARPET_INT_PAD["felt_lower_v"]),
+        min(255, DEFAULTS["felt_lower_v"] + CARPET_INT_PAD["felt_lower_v"]),
+    )
+    params["felt_upper_h"] = trial.suggest_int(
+        "felt_upper_h",
+        max(0, DEFAULTS["felt_upper_h"] - CARPET_INT_PAD["felt_upper_h"]),
+        min(179, DEFAULTS["felt_upper_h"] + CARPET_INT_PAD["felt_upper_h"]),
+    )
+    params["felt_upper_s"] = trial.suggest_int(
+        "felt_upper_s",
+        max(0, DEFAULTS["felt_upper_s"] - CARPET_INT_PAD["felt_upper_s"]),
+        min(255, DEFAULTS["felt_upper_s"] + CARPET_INT_PAD["felt_upper_s"]),
+    )
+    params["felt_upper_v"] = trial.suggest_int(
+        "felt_upper_v",
+        max(0, DEFAULTS["felt_upper_v"] - CARPET_INT_PAD["felt_upper_v"]),
+        min(255, DEFAULTS["felt_upper_v"] + CARPET_INT_PAD["felt_upper_v"]),
+    )
+    params["felt_close_kernel"] = trial.suggest_int(
+        "felt_close_kernel",
+        max(3, DEFAULTS["felt_close_kernel"] - CARPET_INT_PAD["felt_close_kernel"]),
+        min(31, DEFAULTS["felt_close_kernel"] + CARPET_INT_PAD["felt_close_kernel"]),
+        step=2,
+    )
+    params["felt_open_kernel"] = trial.suggest_int(
+        "felt_open_kernel",
+        max(3, DEFAULTS["felt_open_kernel"] - CARPET_INT_PAD["felt_open_kernel"]),
+        min(15, DEFAULTS["felt_open_kernel"] + CARPET_INT_PAD["felt_open_kernel"]),
+        step=2,
+    )
+    area_min_low, area_min_high = stepped_float_bounds(
+        DEFAULTS["contour_area_min_pct"],
+        CARPET_FLOAT_PAD["contour_area_min_pct"],
+    )
+    params["contour_area_min_pct"] = trial.suggest_float(
+        "contour_area_min_pct",
+        area_min_low,
+        area_min_high,
+        step=FLOAT_STEP,
+    )
+    area_max_low, area_max_high = stepped_float_bounds(
+        DEFAULTS["contour_area_max_pct"],
+        CARPET_FLOAT_PAD["contour_area_max_pct"],
+    )
+    params["contour_area_max_pct"] = trial.suggest_float(
+        "contour_area_max_pct",
+        area_max_low,
+        area_max_high,
+        step=FLOAT_STEP,
+    )
+    solidity_low, solidity_high = stepped_float_bounds(
+        DEFAULTS["contour_solidity_min"],
+        CARPET_FLOAT_PAD["contour_solidity_min"],
+    )
+    params["contour_solidity_min"] = trial.suggest_float(
+        "contour_solidity_min",
+        solidity_low,
+        solidity_high,
+        step=FLOAT_STEP,
+    )
+    center_margin_low, center_margin_high = stepped_float_bounds(
+        DEFAULTS["contour_center_margin_pct"],
+        CARPET_FLOAT_PAD["contour_center_margin_pct"],
+    )
+    params["contour_center_margin_pct"] = trial.suggest_float(
+        "contour_center_margin_pct",
+        center_margin_low,
+        center_margin_high,
+        step=FLOAT_STEP,
+    )
+    epsilon_low, epsilon_high = stepped_float_bounds(
+        DEFAULTS["contour_poly_epsilon_pct"],
+        CARPET_FLOAT_PAD["contour_poly_epsilon_pct"],
+    )
+    params["contour_poly_epsilon_pct"] = trial.suggest_float(
+        "contour_poly_epsilon_pct",
+        epsilon_low,
+        epsilon_high,
+        step=FLOAT_STEP,
+    )
 
     params["border_expand"] = trial.suggest_int("border_expand", 5, 150)
     params["max_scan_scale"] = trial.suggest_int("max_scan_scale", 40, 300)
@@ -141,16 +284,28 @@ def suggest_params(trial):
         5,
         min(100, params["max_scan_scale"] - 5),
     )
-    params["n_samples"] = trial.suggest_int("n_samples", 100, 1000, step=20)
+    params["n_samples"] = 20
     params["inlier_thresh"] = trial.suggest_int("inlier_thresh", 1, 12)
 
     for key in sorted(DEFAULTS):
         if not key.startswith(("front_", "side_")):
             continue
         default_value = DEFAULTS[key]
-        low = max(5, default_value - RATIO_PARAM_PAD)
-        high = min(400, default_value + RATIO_PARAM_PAD)
-        params[key] = trial.suggest_int(key, low, high)
+        if key.endswith("_gain"):
+            params[key] = trial.suggest_int(key, -RATIO_PARAM_PAD, RATIO_PARAM_PAD)
+        else:
+            low = max(5, default_value - RATIO_PARAM_PAD)
+            high = min(400, default_value + RATIO_PARAM_PAD)
+            params[key] = trial.suggest_int(key, low, high)
+
+    if params["felt_upper_h"] <= params["felt_lower_h"]:
+        params["felt_upper_h"] = min(179, params["felt_lower_h"] + 1)
+    if params["felt_upper_s"] <= params["felt_lower_s"]:
+        params["felt_upper_s"] = min(255, params["felt_lower_s"] + 1)
+    if params["felt_upper_v"] <= params["felt_lower_v"]:
+        params["felt_upper_v"] = min(255, params["felt_lower_v"] + 1)
+    if params["contour_area_max_pct"] <= params["contour_area_min_pct"]:
+        params["contour_area_max_pct"] = min(99.99, params["contour_area_min_pct"] + 0.01)
 
     return params
 
@@ -167,6 +322,14 @@ def metric_key_for_target(target_score):
     }[target_score]
 
 
+def adjusted_objective_score(score, score_cap, low_score_gamma):
+    capped = min(float(score), float(score_cap))
+    if score_cap <= 0.0:
+        return capped
+    normalized = max(0.0, min(1.0, capped / score_cap))
+    return float(score_cap * (normalized ** low_score_gamma))
+
+
 def format_metric(value):
     if value is None:
         return "not_computed"
@@ -180,12 +343,16 @@ def evaluate_params(
     annotations_by_image,
     base_seed,
     target_score,
+    score_cap,
+    low_score_gamma,
+    min_table_score,
     trial=None,
 ):
     total_images = len(dataset)
     total_carpet = 0.0
     total_table = 0.0
     total_overall = 0.0
+    total_adjusted_target = 0.0
     failures = 0
     first_error = None
     target_metric_key = metric_key_for_target(target_score)
@@ -203,6 +370,10 @@ def evaluate_params(
         try:
             pred_table, pred_carpet, *_ = detect_table(image.copy(), params)
             if pred_table is None or pred_carpet is None:
+                if trial is not None:
+                    reason = f"{record['name']}: detect_table returned an empty quad"
+                    trial.set_user_attr("first_error", reason)
+                    raise optuna.TrialPruned()
                 raise ValueError("detect_table returned an empty quad")
 
             if target_score == "carpet":
@@ -212,7 +383,13 @@ def evaluate_params(
                     images_by_key=images_by_key,
                     annotations_by_image=annotations_by_image,
                 )
-                total_carpet += float(score_info["carpet_score"])
+                carpet_score = float(score_info["carpet_score"])
+                total_carpet += carpet_score
+                total_adjusted_target += adjusted_objective_score(
+                    carpet_score,
+                    score_cap=score_cap,
+                    low_score_gamma=low_score_gamma,
+                )
             else:
                 score_info = score_detected_quads(
                     image_path=record["path"],
@@ -221,9 +398,32 @@ def evaluate_params(
                     images_by_key=images_by_key,
                     annotations_by_image=annotations_by_image,
                 )
-                total_carpet += float(score_info["carpet_score"])
-                total_table += float(score_info["table_score"])
-                total_overall += float(score_info["overall_score"])
+                carpet_score = float(score_info["carpet_score"])
+                table_score = float(score_info["table_score"])
+                overall_score = float(score_info["overall_score"])
+                total_carpet += carpet_score
+                total_table += table_score
+                total_overall += overall_score
+                target_score_value = table_score if target_score == "table" else overall_score
+                total_adjusted_target += adjusted_objective_score(
+                    target_score_value,
+                    score_cap=score_cap,
+                    low_score_gamma=low_score_gamma,
+                )
+                if (
+                    trial is not None
+                    and target_score == "table"
+                    and min_table_score is not None
+                    and min_table_score >= 0.0
+                    and table_score < min_table_score
+                ):
+                    trial.set_user_attr("pruned_image", record["name"])
+                    trial.set_user_attr("pruned_table_score", table_score)
+                    raise optuna.TrialPruned(
+                        f"{record['name']} table_score={table_score:.4f} < {min_table_score:.4f}"
+                    )
+        except optuna.TrialPruned:
+            raise
         except Exception as exc:
             failures += 1
             if first_error is None:
@@ -235,8 +435,10 @@ def evaluate_params(
                 "mean_carpet": total_carpet / processed,
                 "mean_table": total_table / processed,
                 "mean_overall": total_overall / processed,
+                "adjusted_target": total_adjusted_target / processed,
             }
-            trial.report(partial_metrics[target_metric_key], step=processed)
+            report_metric = partial_metrics["adjusted_target"] if target_score in ("table", "overall", "carpet") else partial_metrics[target_metric_key]
+            trial.report(report_metric, step=processed)
             if trial.should_prune():
                 if first_error is not None:
                     trial.set_user_attr("first_error", first_error)
@@ -251,6 +453,7 @@ def evaluate_params(
         "mean_carpet": mean_carpet,
         "mean_table": mean_table,
         "mean_overall": mean_overall,
+        "adjusted_target": total_adjusted_target / denom,
         "failures": failures,
         "successes": total_images - failures,
         "success_rate": (total_images - failures) / denom,
@@ -288,6 +491,9 @@ def save_best_summary(output_path, args, dataset, skipped, best_params, best_tri
         "images_dir": args.images_dir,
         "coco_json": args.coco_json,
         "target_score": args.target_score,
+        "score_cap": args.score_cap,
+        "low_score_gamma": args.low_score_gamma,
+        "min_table_score": args.min_table_score,
         "eligible_images": len(dataset),
         "skipped_images": skipped,
         "best_value": best_trial.value,
@@ -372,6 +578,11 @@ def main():
 
     print(f"Loaded {len(dataset)} eligible images from {args.images_dir}")
     print(f"Optimizing target score: {args.target_score}")
+    print(
+        f"Objective shaping: cap={args.score_cap:.3f}  "
+        f"gamma={args.low_score_gamma:.2f}  "
+        f"min_table_score={args.min_table_score:.3f}"
+    )
     if skipped:
         print(f"Skipped {len(skipped)} images without usable dot annotations or image data")
 
@@ -398,17 +609,22 @@ def main():
             annotations_by_image=annotations_by_image,
             base_seed=args.seed,
             target_score=args.target_score,
+            score_cap=args.score_cap,
+            low_score_gamma=args.low_score_gamma,
+            min_table_score=args.min_table_score,
             trial=trial,
         )
 
         trial.set_user_attr("mean_carpet", metrics["mean_carpet"])
         trial.set_user_attr("mean_table", metrics["mean_table"])
+        trial.set_user_attr("mean_overall", metrics["mean_overall"])
+        trial.set_user_attr("adjusted_target", metrics["adjusted_target"])
         trial.set_user_attr("failures", metrics["failures"])
         trial.set_user_attr("success_rate", metrics["success_rate"])
         if metrics["first_error"] is not None:
             trial.set_user_attr("first_error", metrics["first_error"])
 
-        return metrics[metric_key_for_target(args.target_score)]
+        return metrics["adjusted_target"]
 
     study.optimize(
         objective,
@@ -423,6 +639,7 @@ def main():
 
     print("\nBest trial")
     print(f"  optimized_{args.target_score}: {best_trial.value:.4f}")
+    print(f"  adjusted_target: {format_metric(best_trial.user_attrs.get('adjusted_target'))}")
     print(f"  mean_carpet:  {format_metric(best_trial.user_attrs.get('mean_carpet'))}")
     print(f"  mean_table:   {format_metric(best_trial.user_attrs.get('mean_table'))}")
     print(f"  mean_overall: {format_metric(best_trial.user_attrs.get('mean_overall'))}")

@@ -31,45 +31,6 @@ from table_eval_core import (
     score_detected_quads,
 )
 
-# ── tuneable defaults ──────────────────────────────────────────────────────────
-DEFAULTS = dict(
-    border_expand  = 30,
-    min_scan_scale = 15,   # × 0.01 → 0.30
-    max_scan_scale = 150,  # × 0.01 → 1.80
-    n_samples      = 400,
-    inlier_thresh  = 2,
-    felt_lower_h   = 84,
-    felt_lower_s   = 64,
-    felt_lower_v   = 100,
-    felt_upper_h   = 138,
-    felt_upper_s   = 235,
-    felt_upper_v   = 255,
-    felt_close_kernel = 3,
-    felt_open_kernel = 15,
-    contour_area_min_pct = 6,
-    contour_area_max_pct = 79,
-    contour_solidity_min = 44,
-    contour_center_margin_pct = 19,
-    contour_poly_epsilon_pct = 4,
-)
-
-DEFAULTS.update({
-    "contour_area_max_pct": 68.15,
-    "contour_area_min_pct": 5.39,
-    "contour_center_margin_pct": 29.52,
-    "contour_poly_epsilon_pct": 2.5,
-    "contour_solidity_min": 71.27,
-    "felt_close_kernel": 15,
-    "felt_lower_h": 98,
-    "felt_lower_s": 105,
-    "felt_lower_v": 110,
-    "felt_open_kernel": 11,
-    "felt_upper_h": 138,
-    "felt_upper_s": 236,
-    "felt_upper_v": 245})
-
-
-#Params = [felt_lower_h: 84, felt_lower_s: 64, felt_lower_v: 100, felt_upper_h: 138, felt_upper_s: 235, felt_upper_v: 255, felt_close_kernel: 3, felt_open_kernel: 15, contour_area_min_pct: 6, contour_area_max_pct: 79, contour_solidity_min: 44, contour_center_margin_pct: 19, contour_poly_epsilon_pct: 4]
 WINDOW      = "detect_table_tester"
 CTRL_WINDOW = "controls"
 WARP_WIDTH  = 1000
@@ -143,7 +104,41 @@ def ratio_defaults_from_presets():
     return defaults
 
 
-DEFAULTS.update(ratio_defaults_from_presets())
+# ── tuneable defaults ──────────────────────────────────────────────────────────
+DEFAULTS = {
+    # Carpet quad parameters.
+    "felt_lower_h": 98,
+    "felt_lower_s": 105,
+    "felt_lower_v": 110,
+    "felt_upper_h": 138,
+    "felt_upper_s": 236,
+    "felt_upper_v": 245,
+    "felt_close_kernel": 15,
+    "felt_open_kernel": 11,
+    "contour_area_min_pct": 5.39,
+    "contour_area_max_pct": 68.15,
+    "contour_solidity_min": 71.27,
+    "contour_center_margin_pct": 29.52,
+    "contour_poly_epsilon_pct": 2.5,
+
+    # Table quad parameters.
+    "border_expand": 30,
+    "min_scan_scale": 15,   # x 0.01 -> 0.15
+    "max_scan_scale": 150,  # x 0.01 -> 1.50
+    "n_samples": 20,
+    "inlier_thresh": 2,
+
+    # Table quad border-ratio parameters.
+    **ratio_defaults_from_presets(),
+    "front_depth_gain": 0,
+    "front_lateral_gain": 0,
+    "front_vertical_gain": 0,
+    "front_skew_gain": 0,
+    "side_depth_gain": 0,
+    "side_lateral_gain": 0,
+    "side_vertical_gain": 0,
+    "side_skew_gain": 0,
+}
 
 # ══════════════════════════════════════════════════════════════════════════════
 # RANSAC line fitter
@@ -563,6 +558,28 @@ def mirror_ratio_profile(profile):
     ]
 
 
+def carpet_perspective_features(approx_carpet):
+    pts = order_points(approx_carpet.reshape(4, 2)).astype(np.float64)
+    top_len, right_len, bottom_len, left_len = quad_edge_lengths(pts)
+    top_mid = 0.5 * (pts[0] + pts[1])
+    bottom_mid = 0.5 * (pts[3] + pts[2])
+    centroid = pts.mean(axis=0)
+
+    mean_h = max(1.0, 0.5 * (top_len + bottom_len))
+    side_sum = max(1.0, left_len + right_len)
+    depth_sum = max(1.0, top_len + bottom_len)
+    image_h = max(1.0, float(np.max(pts[:, 1]) - np.min(pts[:, 1])))
+
+    return {
+        "depth_strength": float((bottom_len - top_len) / depth_sum),
+        "lateral_strength": float((left_len - right_len) / side_sum),
+        "vertical_position": float((centroid[1] - np.min(pts[:, 1])) / image_h),
+        "skew_strength": float((bottom_mid[0] - top_mid[0]) / mean_h),
+        "right_len": float(right_len),
+        "left_len": float(left_len),
+    }
+
+
 def ratio_profile_for_view(view, approx_carpet, params=None):
     base_profile = BORDER_RATIO_PRESETS.get(view, BORDER_RATIO_PRESETS["front"])
     profile = []
@@ -575,12 +592,56 @@ def ratio_profile_for_view(view, approx_carpet, params=None):
         else:
             profile.append(tuple(edge_ratios))
 
-    if view != "side":
+    if view not in EDITABLE_RATIO_VIEWS or params is None:
         return profile
 
-    pts = order_points(approx_carpet.reshape(4, 2)).astype(np.float64)
-    _, right_len, _, left_len = quad_edge_lengths(pts)
-    return mirror_ratio_profile(profile) if right_len > left_len else profile
+    features = carpet_perspective_features(approx_carpet)
+    if view == "side" and features["right_len"] > features["left_len"]:
+        profile = mirror_ratio_profile(profile)
+        features["lateral_strength"] *= -1.0
+        features["skew_strength"] *= -1.0
+
+    depth_gain = params.get(f"{view}_depth_gain", DEFAULTS[f"{view}_depth_gain"]) / RATIO_TRACKBAR_SCALE
+    lateral_gain = params.get(f"{view}_lateral_gain", DEFAULTS[f"{view}_lateral_gain"]) / RATIO_TRACKBAR_SCALE
+    vertical_gain = params.get(f"{view}_vertical_gain", DEFAULTS[f"{view}_vertical_gain"]) / RATIO_TRACKBAR_SCALE
+    skew_gain = params.get(f"{view}_skew_gain", DEFAULTS[f"{view}_skew_gain"]) / RATIO_TRACKBAR_SCALE
+
+    depth_feature = features["depth_strength"]
+    lateral_feature = features["lateral_strength"]
+    vertical_feature = features["vertical_position"] - 0.5
+    skew_feature = features["skew_strength"]
+
+    endpoint_signs = (
+        (-1.0, 1.0),
+        (1.0, 1.0),
+        (1.0, -1.0),
+        (-1.0, -1.0),
+    )
+    depth_edge_signs = (
+        (1.0, 1.0),
+        (0.0, 0.0),
+        (-1.0, -1.0),
+        (0.0, 0.0),
+    )
+
+    adjusted_profile = []
+    for edge_idx, (start_ratio, end_ratio) in enumerate(profile):
+        start_sign, end_sign = endpoint_signs[edge_idx]
+        depth_start, depth_end = depth_edge_signs[edge_idx]
+        start_ratio += depth_gain * depth_feature * depth_start
+        end_ratio += depth_gain * depth_feature * depth_end
+        start_ratio += lateral_gain * lateral_feature * start_sign
+        end_ratio += lateral_gain * lateral_feature * end_sign
+        start_ratio += vertical_gain * vertical_feature
+        end_ratio += vertical_gain * vertical_feature
+        start_ratio += skew_gain * skew_feature * start_sign
+        end_ratio += skew_gain * skew_feature * end_sign
+        adjusted_profile.append((
+            max(0.05, float(start_ratio)),
+            max(0.05, float(end_ratio)),
+        ))
+
+    return adjusted_profile
 
 
 def estimate_border_px_per_edge(approx_carpet, view, params=None):
@@ -1012,7 +1073,6 @@ def detect_table(image, params):
     view = resolve_view(image, params)
     quad_ordered, mask = detect_carpet_quad(image, params)
     if quad_ordered is None:
-        print("Countour not found for image")
         return None, None, None, None
     
 
@@ -1088,8 +1148,7 @@ def print_table_eval_score(image_path, score_info):
 def build_views(image, params, image_path=None, eval_context=None):
     table_quad, carpet_quad, mask, debug_data, scan_quad = detect_table(image, params)
     view = resolve_view(image, params)
-    #display_table_quad = scan_quad if scan_quad is not None else table_quad
-    display_table_quad = scan_quad
+    display_table_quad = scan_quad if scan_quad is not None else table_quad
     warped_table, warp_src = warp_table_view_consistent(image, display_table_quad, view)
     score_info = None
 
