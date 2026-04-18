@@ -855,6 +855,94 @@ def quad_quality(pred_quad, gt_quad, expected_relation, reference_scales=None, e
     }
 
 
+def quad_gap_quality(pred_quad, anchor_quad, reference_quad, reference_scales=None, edge_weights=None):
+    _, pred_edges = quad_edge_geometry(pred_quad)
+    _, anchor_edges = quad_edge_geometry(anchor_quad)
+    _, ref_edges = quad_edge_geometry(reference_quad)
+
+    if pred_edges is None or anchor_edges is None or ref_edges is None:
+        return {
+            "mean_angle_deg": float("inf"),
+            "mean_distance_px": float("inf"),
+            "mean_violation_px": float("inf"),
+            "mean_gap_error_px": float("inf"),
+            "edge_angles_deg": [180.0, 180.0, 180.0, 180.0],
+            "edge_distances_px": [float("inf"), float("inf"), float("inf"), float("inf")],
+            "edge_violation_px": [float("inf"), float("inf"), float("inf"), float("inf")],
+            "edge_gap_error_px": [float("inf"), float("inf"), float("inf"), float("inf")],
+            "edge_parallel_scores": [0.0, 0.0, 0.0, 0.0],
+            "edge_distance_scores": [0.0, 0.0, 0.0, 0.0],
+            "edge_relation_scores": [0.0, 0.0, 0.0, 0.0],
+            "score": 0.0,
+        }
+
+    edge_parallel_scores = []
+    edge_distance_scores = []
+    edge_relation_scores = []
+    edge_angles_deg = []
+    edge_distances_px = []
+    edge_violation_px = []
+    edge_gap_error_px = []
+
+    for edge_idx, (pred_edge, anchor_edge, ref_edge) in enumerate(zip(pred_edges, anchor_edges, ref_edges)):
+        pred_dir = pred_edge["direction"]
+        ref_dir = ref_edge["direction"]
+        parallel_cos = float(np.clip(abs(np.dot(pred_dir, ref_dir)), 0.0, 1.0))
+        angle_deg = float(np.degrees(np.arccos(parallel_cos)))
+        parallel_score = max(0.0, 1.0 - angle_deg / MAX_PARALLEL_ANGLE_DEG)
+
+        pred_d1 = float(np.dot(pred_edge["p1"] - anchor_edge["p1"], anchor_edge["normal"]))
+        pred_d2 = float(np.dot(pred_edge["p2"] - anchor_edge["p1"], anchor_edge["normal"]))
+        ref_d1 = float(np.dot(ref_edge["p1"] - anchor_edge["p1"], anchor_edge["normal"]))
+        ref_d2 = float(np.dot(ref_edge["p2"] - anchor_edge["p1"], anchor_edge["normal"]))
+
+        gap_error = max(abs(pred_d1 - ref_d1), abs(pred_d2 - ref_d2))
+        outside_violation = max(max(0.0, -pred_d1), max(0.0, -pred_d2))
+
+        ref_scale = anchor_edge["length"]
+        if reference_scales is not None and edge_idx < len(reference_scales):
+            ref_scale = max(float(reference_scales[edge_idx]), 1.0)
+
+        distance_score = ref_scale / (ref_scale + gap_error)
+        base_relation_score = ref_scale / (ref_scale + outside_violation)
+        relation_score = base_relation_score * base_relation_score
+
+        edge_parallel_scores.append(parallel_score)
+        edge_distance_scores.append(distance_score)
+        edge_relation_scores.append(relation_score)
+        edge_angles_deg.append(angle_deg)
+        edge_distances_px.append(gap_error)
+        edge_violation_px.append(outside_violation)
+        edge_gap_error_px.append(gap_error)
+
+    edge_scores = [
+        parallel * relation * distance
+        for parallel, relation, distance in zip(
+            edge_parallel_scores,
+            edge_relation_scores,
+            edge_distance_scores,
+        )
+    ]
+    if edge_weights is None:
+        edge_weights = [1.0] * len(edge_scores)
+    score = float(np.average(edge_scores, weights=edge_weights))
+
+    return {
+        "mean_angle_deg": float(np.mean(edge_angles_deg)),
+        "mean_distance_px": float(np.mean(edge_distances_px)),
+        "mean_violation_px": float(np.mean(edge_violation_px)),
+        "mean_gap_error_px": float(np.mean(edge_gap_error_px)),
+        "edge_angles_deg": edge_angles_deg,
+        "edge_distances_px": edge_distances_px,
+        "edge_violation_px": edge_violation_px,
+        "edge_gap_error_px": edge_gap_error_px,
+        "edge_parallel_scores": edge_parallel_scores,
+        "edge_distance_scores": edge_distance_scores,
+        "edge_relation_scores": edge_relation_scores,
+        "score": score,
+    }
+
+
 def score_detected_quads(
     image_path,
     pred_carpet,
@@ -891,10 +979,10 @@ def score_detected_quads(
         expected_relation="inside",
         reference_scales=reference_scales,
     )
-    table_metrics = quad_quality(
+    table_metrics = quad_gap_quality(
         pred_table,
+        dot_quad,
         ref_table_quad,
-        expected_relation="match",
         reference_scales=reference_scales,
         edge_weights=table_edge_weights,
     )

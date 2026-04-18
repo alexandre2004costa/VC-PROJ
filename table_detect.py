@@ -139,7 +139,8 @@ DEFAULTS = {
     "side_vertical_gain": 0,
     "side_skew_gain": 0,
 }
-#DEFAULTS.update({ "felt_lower_h": 97, "felt_lower_s": 77, "felt_lower_v": 89, "felt_upper_h": 138, "felt_upper_s": 243, "felt_upper_v": 248, "felt_close_kernel": 13, "felt_open_kernel": 7, "contour_area_min_pct": 3.19, "contour_area_max_pct": 69.37, "contour_solidity_min": 72.08999999999999, "contour_center_margin_pct": 25.950000000000003, "contour_poly_epsilon_pct": 2.4000000000000004, "border_expand": 145, "max_scan_scale": 63, "min_scan_scale": 29, "inlier_thresh": 6, "front_bottom_end": 80, "front_bottom_start": 95, "front_depth_gain": 93, "front_lateral_gain": 43, "front_left_end": 157, "front_left_start": 199, "front_right_end": 156, "front_right_start": 115, "front_skew_gain": -67, "front_top_end": 222, "front_top_start": 204, "front_vertical_gain": -64, "side_bottom_end": 151, "side_bottom_start": 135, "side_depth_gain": -55, "side_lateral_gain": -41, "side_left_end":151, "side_left_start": 258, "side_right_end": 144, "side_right_start": 160, "side_skew_gain": -2, "side_top_end": 132, "side_top_start": 133, "side_vertical_gain": -70})
+#DEFAULTS.update({'felt_lower_h': 98, 'felt_lower_s': 114, 'felt_lower_v': 93, 'felt_upper_h': 136, 'felt_upper_s': 240, 'felt_upper_v': 251, 'felt_close_kernel': 15,
+ #                 'felt_open_kernel': 7, 'contour_area_min_pct': 5.51, 'contour_area_max_pct': 66.32000000000001, 'contour_solidity_min': 70.97999999999999, 'contour_center_margin_pct': 28.509999999999998, 'contour_poly_epsilon_pct': 3.12, 'border_expand': 124, 'max_scan_scale': 2.85, 'min_scan_scale': 0.4, 'inlier_thresh': 7.54, 'front_bottom_end': 0.57, 'front_bottom_start': 2.5700000000000003, 'front_depth_gain': 1.16, 'front_lateral_gain': 0.97, 'front_left_end': 0.91, 'front_left_start': 1.9300000000000002, 'front_right_end': 1.1400000000000001, 'front_right_start': 0.68, 'front_skew_gain': 0.16000000000000014, 'front_top_end': 0.1, 'front_top_start': 0.65, 'front_vertical_gain': -1.05, 'side_bottom_end': 2.6, 'side_bottom_start': 2.41, 'side_depth_gain': -0.6, 'side_lateral_gain': -0.09999999999999987, 'side_left_end': 1.12, 'side_left_start': 0.7400000000000001, 'side_right_end': 1.3, 'side_right_start': 0.13, 'side_skew_gain': 0.27, 'side_top_end': 0.46, 'side_top_start': 1.99, 'side_vertical_gain': 0.1100000000000001})
 
 # ══════════════════════════════════════════════════════════════════════════════
 # RANSAC line fitter
@@ -677,11 +678,16 @@ def fit_line_from_hits_ransac(transition_pts, n_iter=500, inlier_thresh=4.0):
     if n < 2:
         return None
 
+    # Make the scan fit deterministic for the same hit set so the returned
+    # warp quad does not drift between runs.
+    seed_basis = int(np.sum(np.round(pts * 100.0)))
+    rng = np.random.default_rng(seed_basis & 0xFFFFFFFF)
+
     best_line = None
     best_count = 0
 
     for _ in range(n_iter):
-        i, j = np.random.choice(n, 2, replace=False)
+        i, j = rng.choice(n, 2, replace=False)
         p1, p2 = pts[i], pts[j]
         d = p2 - p1
         length = np.linalg.norm(d)
@@ -1074,7 +1080,7 @@ def detect_table(image, params):
     view = resolve_view(image, params)
     quad_ordered, mask = detect_carpet_quad(image, params)
     if quad_ordered is None:
-        return None, None, None, None
+        return None, None, None, None, None
     
 
     scan_quad, debug_rays = detect_table_edges(
@@ -1091,23 +1097,32 @@ def detect_table(image, params):
     # muitas bordas, mas a parte preta da mesa confunde-se com fundo/sombras.
     # O modelo geometrico usa o pano como ancora e expande de forma diferente
     # para top_down, front e side.
-    approx_expanded = estimate_table_quad_by_view(
+    model_quad = estimate_table_quad_by_view(
         image,
         quad_ordered,
         view,
         scan_quad=scan_quad,
     )
 
-    if approx_expanded is not None:
-        approx_expanded = constrain_quad_to_scan_band(approx_expanded, debug_rays)
+    if model_quad is not None:
+        model_quad = constrain_quad_to_scan_band(model_quad, debug_rays)
 
-    if approx_expanded is None:
-        approx_expanded = scan_quad
+    if model_quad is None:
+        model_quad = scan_quad
 
-    if approx_expanded is None:
-        approx_expanded = expand_polygon(quad_ordered, params['border_expand'])
+    if model_quad is None:
+        model_quad = expand_polygon(quad_ordered, params['border_expand'])
 
-    return approx_expanded, quad_ordered, mask, debug_rays, scan_quad
+    final_quad = model_quad
+    if scan_quad is not None:
+        if view == "top_down":
+            final_quad = scan_quad
+        elif view == "side":
+            weak_scan_edge = any(edge.get("fit_mode") == "none" for edge in debug_rays)
+            if not weak_scan_edge:
+                final_quad = scan_quad
+
+    return final_quad, quad_ordered, mask, debug_rays, scan_quad
 
 
 
@@ -1149,7 +1164,7 @@ def print_table_eval_score(image_path, score_info):
 def build_views(image, params, image_path=None, eval_context=None):
     table_quad, carpet_quad, mask, debug_data, scan_quad = detect_table(image, params)
     view = resolve_view(image, params)
-    display_table_quad = scan_quad if scan_quad is not None else table_quad
+    display_table_quad = table_quad
     warped_table, warp_src = warp_table_view_consistent(image, display_table_quad, view)
     score_info = None
 
