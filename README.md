@@ -58,34 +58,36 @@ Run the professor-style metrics:
 
 Evaluation was run with `--iou-threshold 0.3` on `development_set` using `new/_annotations.coco.json`.
 
+Metrics
+
 | Metric | Value |
 | --- | ---: |
 | GT balls | 560 |
-| Predicted balls | 535 |
-| Correctly localized balls | 521 |
-| Localization false positives | 14 |
-| Missed localizations | 39 |
-| Localization precision | 0.974 |
-| Localization recall | 0.930 |
-| Localization F1 | 0.952 |
-| Correct family detections | 485 |
-| Family type mismatches | 36 |
-| Family precision | 0.907 |
-| Family recall | 0.866 |
-| Family F1 | 0.886 |
-| Invalid numbers | 20 |
+| Predicted balls | 526 |
+| Correctly localized balls | 518 |
+| Localization false positives | 8 |
+| Missed localizations | 42 |
+| Localization precision | 0.985 |
+| Localization recall | 0.925 |
+| Localization F1 | 0.954 |
+| Correct family detections | 486 |
+| Family type mismatches | 32 |
+| Family precision | 0.924 |
+| Family recall | 0.868 |
+| Family F1 | 0.895 |
+| Invalid numbers | 11 |
 | Duplicate numbers | 0 |
 
-Professor-style metrics:
+Professor metrics
 
 | Metric | Value |
 | --- | ---: |
-| Ball Count MAE | 0.8600 |
-| Ball Count Accuracy | 0.4200 |
-| BBox Detection IoU | 0.7635 |
-| Average undetected balls | 7.14% |
-| Average correctly classified balls | 84.45% |
-| Average incorrectly classified balls | 8.40% |
+| Ball Count MAE | 0.8400 |
+| Ball Count Accuracy | 0.3800 |
+| BBox Detection IoU | 0.7565 |
+| Average undetected balls | 7.80% |
+| Average correctly classified balls | 85.69% |
+| Average incorrectly classified balls | 6.51% |
 
 ## File Map
 
