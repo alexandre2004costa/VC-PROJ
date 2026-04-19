@@ -11,7 +11,7 @@ from split_images_by_view import classify_image_path, extract_view_features
 from table_logic import order_points
 
 
-DEFAULT_COCO_PATH = "original/_annotations.coco.json"
+DEFAULT_COCO_PATH = "new/_annotations.coco.json"
 DEFAULT_IMAGES_DIR = str(Path(DEFAULT_COCO_PATH).parent)
 DEFAULT_MANUAL_TABLE_QUADS_PATH = "output/manual_table_annotations/manual_table_quads.json"
 DOT_CATEGORY_NAME = "Dot"
