@@ -2,10 +2,13 @@ import json
 import cv2
 import os
 import numpy as np
-from table_logic import warp_table
+from table_logic import (
+    detect_table,
+    normalize_detect_table_params,
+    table_params_for_image,
+    warp_table,
+)
 from ball import *
-from table_logic import detect_table
-from split_images_by_view import classify_image_view
 
 BALL_CATEGORIES = {"Solid", "Striped", "Black", "Cue"}
 FELT_H_MARGIN  = 15
@@ -20,48 +23,6 @@ AREA_MAX       = 9724
 CIRCULARITY_MIN= 24
 ASPECT_MIN     = 47
 ASPECT_MAX     = 201
-
-BASE_TABLE_PARAMS = dict(
-    border_expand=30,
-    min_scan_scale=15,
-    max_scan_scale=150,
-    n_samples=40,
-    inlier_thresh=2,
-    min_offset=8,
-    canny_low=30,
-    canny_high=100,
-    method=0,
-)
-
-TABLE_PARAMS_BY_VIEW = {
-    "front": BASE_TABLE_PARAMS,
-    # Nas vistas laterais a mesa esta mais deformada pela perspetiva; usamos
-    # mais raios e uma janela maior para encontrar a borda exterior.
-    "side": {
-        **BASE_TABLE_PARAMS,
-        "border_expand": 42,
-        "min_scan_scale": 8,
-        "max_scan_scale": 220,
-        "n_samples": 80,
-        "inlier_thresh": 4,
-    },
-    # Nas top-down o felt e quase retangular; a borda exterior esta mais perto,
-    # por isso uma expansao menor evita apanhar fundo/overlays.
-    "top_down": {
-        **BASE_TABLE_PARAMS,
-        "border_expand": 24,
-        "min_scan_scale": 5,
-        "max_scan_scale": 120,
-        "n_samples": 70,
-        "inlier_thresh": 2,
-    },
-}
-
-
-def table_params_for_view(view):
-    params = TABLE_PARAMS_BY_VIEW.get(view, BASE_TABLE_PARAMS).copy()
-    params["view"] = view
-    return params
 
 def load_input(json_path):
     with open(json_path, "r") as f:
@@ -106,14 +67,10 @@ def process_image(image_path, debug_dir,
     if image is None:
         raise ValueError(f"Erro a carregar imagem: {image_path}")
 
-    # Usa parametros especificos para a vista da imagem. Isto ajuda porque
-    # front, side e top_down precisam de scans/expansoes diferentes.
     if table_params is None:
-        table_view = classify_image_view(image)
-        params = table_params_for_view(table_view)
+        params = table_params_for_image(image)
     else:
-        params = table_params.copy()
-        table_view = params.get("view", "custom")
+        params = normalize_detect_table_params(table_params)
 
 
     table_quad, carpet_quad, mask, _ = detect_table(image.copy(), params)
