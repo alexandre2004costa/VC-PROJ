@@ -2,10 +2,9 @@ import json
 import cv2
 import os
 import numpy as np
-from table import warp_table
+from table_logic import warp_table
 from ball import *
-from table_detect import detect_table
-from table import detect_table as detect_table_org
+from table_logic import detect_table
 from split_images_by_view import classify_image_view
 
 BALL_CATEGORIES = {"Solid", "Striped", "Black", "Cue"}
@@ -117,13 +116,7 @@ def process_image(image_path, debug_dir,
         table_view = params.get("view", "custom")
 
 
-    table_quad, carpet_quad, mask, _, _, _ = detect_table(image.copy(), params)
-    if table_quad is None or len(table_quad) != 4:
-        fallback_table_quad, fallback_carpet_quad, fallback_mask = detect_table_org(image.copy())
-        if fallback_table_quad is not None and len(fallback_table_quad) == 4:
-            table_quad = fallback_table_quad
-            carpet_quad = fallback_carpet_quad
-            mask = fallback_mask
+    table_quad, carpet_quad, mask, _ = detect_table(image.copy(), params)
 
     if mask is None:
         mask = np.zeros(image.shape[:2], dtype=np.uint8)

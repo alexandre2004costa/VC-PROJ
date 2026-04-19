@@ -11,7 +11,7 @@ try:
 except ModuleNotFoundError:
     optuna = None
 
-from table_detect import DEFAULTS, RATIO_TRACKBAR_SCALE, detect_table
+from table_logic import DEFAULTS, RATIO_TRACKBAR_SCALE, detect_table
 from table_eval_core import (
     DEFAULT_COCO_PATH,
     MIN_DOT_POINTS,
@@ -74,7 +74,7 @@ CARPET_PARAM_KEYS = (
     "contour_center_margin_pct",
     "contour_poly_epsilon_pct",
 )
-FRONT_TUNABLE_PARAM_KEYS = (
+TUNABLE_PARAM_KEYS = (
     "front_bottom_end",
     "front_bottom_start",
     "front_depth_gain",
@@ -168,7 +168,7 @@ def parse_args():
         default=None,
         help=(
             "Optional JSON file with already-found carpet params. If omitted, non-tuned params "
-            "stay exactly as table_detect.DEFAULTS."
+            "stay exactly as table_logic.DEFAULTS."
         ),
     )
     parser.add_argument(
@@ -276,7 +276,7 @@ def load_frozen_carpet_params(json_path):
     return frozen
 
 
-def suggest_params(trial, frozen_carpet_params=None, tunable_param_keys=FRONT_TUNABLE_PARAM_KEYS):
+def suggest_params(trial, frozen_carpet_params=None, tunable_param_keys=TUNABLE_PARAM_KEYS):
     params = DEFAULTS.copy()
     if frozen_carpet_params:
         params.update(frozen_carpet_params)
@@ -432,7 +432,7 @@ def trial_seed(base_seed, trial_number, image_index):
     return int(base_seed + trial_number * 100003 + image_index)
 
 
-def default_trial_params(tunable_param_keys=FRONT_TUNABLE_PARAM_KEYS):
+def default_trial_params(tunable_param_keys=TUNABLE_PARAM_KEYS):
     params = {}
 
     for key in tunable_param_keys:
@@ -640,7 +640,7 @@ def save_best_summary(output_path, args, dataset, skipped, best_params, best_tri
         "images_dir": args.images_dir,
         "coco_json": args.coco_json,
         "view_filter": args.view_filter,
-        "tunable_param_keys": list(FRONT_TUNABLE_PARAM_KEYS),
+        "tunable_param_keys": list(TUNABLE_PARAM_KEYS),
         "target_score": args.target_score,
         "score_cap": args.score_cap,
         "low_score_gamma": args.low_score_gamma,
@@ -720,7 +720,7 @@ def main():
     if frozen_carpet_params:
         print(f"Freezing carpet params from {args.freeze_carpet_params}")
     else:
-        print("No frozen carpet params provided; non-tuned params stay at table_detect.DEFAULTS.")
+        print("No frozen carpet params provided; non-tuned params stay at table_logic.DEFAULTS.")
 
     images_by_key, annotations_by_image, _ = load_coco_annotations(args.coco_json)
     dataset, skipped = load_dataset(
@@ -737,7 +737,7 @@ def main():
 
     print(f"Loaded {len(dataset)} eligible {args.view_filter} images from {args.images_dir}")
     print(f"Optimizing target score: {args.target_score}")
-    print(f"Tunable params: {', '.join(FRONT_TUNABLE_PARAM_KEYS)}")
+    print(f"Tunable params: {', '.join(TUNABLE_PARAM_KEYS)}")
     print(
         f"Objective shaping: cap={args.score_cap:.3f}  "
         f"gamma={args.low_score_gamma:.2f}  "
@@ -763,23 +763,23 @@ def main():
         sampler=sampler,
         pruner=pruner,
     )
-    baseline_trial_params = default_trial_params(FRONT_TUNABLE_PARAM_KEYS)
+    baseline_trial_params = default_trial_params(TUNABLE_PARAM_KEYS)
     study.enqueue_trial(
         baseline_trial_params,
         user_attrs={
-            "seeded_from": "table_detect.DEFAULTS",
+            "seeded_from": "table_logic.DEFAULTS",
             "frozen_carpet_params": bool(frozen_carpet_params),
             "view_filter": args.view_filter,
         },
         skip_if_exists=True,
     )
-    print("Enqueued baseline trial from table_detect.DEFAULTS (skip_if_exists=True)")
+    print("Enqueued baseline trial from table_logic.DEFAULTS (skip_if_exists=True)")
 
     def objective(trial):
         params = suggest_params(
             trial,
             frozen_carpet_params=frozen_carpet_params,
-            tunable_param_keys=FRONT_TUNABLE_PARAM_KEYS,
+            tunable_param_keys=TUNABLE_PARAM_KEYS,
         )
         metrics = evaluate_params(
             params=params,

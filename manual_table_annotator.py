@@ -6,7 +6,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from table import warp_table
+from table_logic import warp_table
 
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}

@@ -18,23 +18,10 @@ Usage:
   python test_detect_table.py img1.jpg img2.jpg   # explicit files
 """
 
-import sys
-import os
-import glob
 import cv2
 import numpy as np
-from table import estimate_table_quad_by_view, order_points
 from split_images_by_view import build_felt_mask, classify_image_view
-from table_eval_core import (
-    DEFAULT_COCO_PATH as TABLE_EVAL_COCO_PATH,
-    load_coco_annotations,
-    score_detected_quads,
-)
 
-WINDOW      = "detect_table_tester"
-CTRL_WINDOW = "controls"
-WARP_WIDTH  = 1000
-WARP_HEIGHT = 500
 RATIO_TRACKBAR_SCALE = 100
 RATIO_TRACKBAR_MAX   = 400
 EDGE_NAMES = ("top", "right", "bottom", "left")
@@ -188,18 +175,6 @@ DEFAULTS.update({
     "front_top_start": 35,
     "front_vertical_gain": -71
 })
-
-# 0.9316 front params Params = [front_bottom_end: 2.01, front_bottom_start: 0.91, front_depth_gain: -1.1099999999999999, front_lateral_gain: 0.40000000000000013, front_left_end: 1.62, front_left_start: 2.04, front_right_end: 1.49, front_right_start: 1.01, front_skew_gain: -0.1499999999999999, front_top_end: 0.5, front_top_start: 0.35, front_vertical_gain: -0.71]
-
-def format_param_for_display(key, value):
-    if key in ("min_scan_scale", "max_scan_scale"):
-        return f"{float(value) / 100.0:.2f}"
-    if key.startswith(("front_", "side_")):
-        return f"{float(value) / RATIO_TRACKBAR_SCALE:.2f}"
-    if key == "inlier_thresh":
-        return f"{float(value):.2f}"
-    return str(value)
-
 
 #  0.83783 Params = [border_expand: 105, max_scan_scale: 1.06, min_scan_scale: 0.13, inlier_thresh: 3.86, front_bottom_end: 0.51, front_bottom_start: 0.35, front_depth_gain: -0.3799999999999999, front_lateral_gain: -0.42999999999999994, front_left_end: 0.66, front_left_start: 1.82, front_right_end: 1.85, front_right_start: 1.83, front_skew_gain: 1.0000000000000002, front_top_end: 0.32, front_top_start: 0.05, front_vertical_gain: 0.28, side_bottom_end: 1.49, side_bottom_start: 1.5, side_depth_gain: -0.18999999999999995, side_lateral_gain: 0.15000000000000013, side_left_end: 0.9900000000000001, side_left_start: 0.78, side_right_end: 1.34, side_right_start: 1.1500000000000001, side_skew_gain: 0.020000000000000018, side_top_end: 0.24, side_top_start: 0.14, side_vertical_gain: -0.8499999999999999]
 # 873 Params = [border_expand: 69, max_scan_scale: 1.17, min_scan_scale: 0.16, inlier_thresh: 8.86, front_bottom_end: 0.6000000000000001, front_bottom_start: 0.49, front_depth_gain: 0.24, front_lateral_gain: 0.33000000000000007, front_left_end: 0.52, front_left_start: 1.2400000000000002, front_right_end: 2.9699999999999998, front_right_start: 2.18, front_skew_gain: 0.13000000000000012, front_top_end: 0.11, front_top_start: 0.13, front_vertical_gain: 0.30000000000000004, side_bottom_end: 0.9199999999999999, side_bottom_start: 3.7300000000000004, side_depth_gain: -0.3999999999999999, side_lateral_gain: -0.3699999999999999, side_left_end: 0.5, side_left_start: 1.7000000000000002, side_right_end: 1.98, side_right_start: 0.47, side_skew_gain: 0.020000000000000018, side_top_end: 0.43, side_top_start: 0.21000000000000002, side_vertical_gain: 0.52]
@@ -495,17 +470,6 @@ def resolve_view(image, params=None):
     return view
 
 
-def rotate_warp_order(pts, quarter_turns):
-    quarter_turns %= 4
-    if quarter_turns == 0:
-        return pts
-    if quarter_turns == 1:
-        return pts[[3, 0, 1, 2]]
-    if quarter_turns == 2:
-        return pts[[2, 3, 0, 1]]
-    return pts[[1, 2, 3, 0]]
-
-
 def quad_edge_lengths(pts):
     return (
         np.linalg.norm(pts[1] - pts[0]),
@@ -513,57 +477,6 @@ def quad_edge_lengths(pts):
         np.linalg.norm(pts[2] - pts[3]),
         np.linalg.norm(pts[3] - pts[0]),
     )
-
-
-def order_points_for_warp(table_quad, view):
-    """
-    Normalize the detected quad before warping.
-
-    For front/side we keep the raw image ordering and rotate the destination
-    canvas instead, so the warp matches the landscape orientation of top_down.
-    """
-    pts = order_points(table_quad.reshape(4, 2)).astype(np.float32)
-    top_len, right_len, bottom_len, left_len = quad_edge_lengths(pts)
-
-    if view == "top_down":
-        # Top-down shots should stay as a landscape table in the canonical warp.
-        if (top_len + bottom_len) < (left_len + right_len):
-            left_mid_y = 0.5 * (pts[0, 1] + pts[3, 1])
-            right_mid_y = 0.5 * (pts[1, 1] + pts[2, 1])
-            pts = rotate_warp_order(pts, 1 if left_mid_y <= right_mid_y else 3)
-
-    return pts
-
-
-def warp_destination_for_view(view, width, height):
-    if view in ("front", "side"):
-        # Rotate perspective views into the same landscape/table-from-above
-        # orientation used by the top-down samples.
-        return np.array([
-            [0, height - 1],
-            [0, 0],
-            [width - 1, 0],
-            [width - 1, height - 1],
-        ], dtype=np.float32)
-
-    return np.array([
-        [0, 0],
-        [width - 1, 0],
-        [width - 1, height - 1],
-        [0, height - 1],
-    ], dtype=np.float32)
-
-
-def warp_table_view_consistent(image, table_quad, view, width=WARP_WIDTH, height=WARP_HEIGHT):
-    if table_quad is None or len(table_quad) != 4:
-        return np.zeros((height, width, 3), dtype=np.uint8), None
-
-    src = order_points_for_warp(table_quad, view)
-    dst = warp_destination_for_view(view, width, height)
-
-    transform = cv2.getPerspectiveTransform(src, dst)
-    warped = cv2.warpPerspective(image, transform, (width, height))
-    return warped, src
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -1168,7 +1081,7 @@ def detect_table(image, params):
     view = resolve_view(image, params)
     quad_ordered, mask = detect_carpet_quad(image, params)
     if quad_ordered is None:
-        return None, None, None, None, None
+        return None, None, None, None, None, None
     
 
     scan_quad, debug_rays = detect_table_edges(
@@ -1181,13 +1094,12 @@ def detect_table(image, params):
         max_scan_scale   = params['max_scan_scale'] / 100.0,
     )
 
+    if scan_quad is not None and view=="front":
+        return scan_quad, quad_ordered, mask, debug_rays
     # Ajuste final por tipo de vista. O scan por cor encontra bem o pano e
     # muitas bordas, mas a parte preta da mesa confunde-se com fundo/sombras.
     # O modelo geometrico usa o pano como ancora e expande de forma diferente
     # para top_down, front e side.
-    if scan_quad is not None and view == "front":
-        return scan_quad, quad_ordered, mask, debug_rays
-    
     model_quad = estimate_table_quad_by_view(
         image,
         quad_ordered,
@@ -1217,399 +1129,608 @@ def detect_table(image, params):
 
 
 
+def intersect_lines(p1, d1, p2, d2):
+    cross = d1[0] * d2[1] - d1[1] * d2[0]
+    if abs(cross) < 1e-10:
+        return None
 
-# ══════════════════════════════════════════════════════════════════════════════
-# View builders
-# ══════════════════════════════════════════════════════════════════════════════
-
-VIEW_NAMES = ["RESULT", "MASK", "EDGES", "SCAN DEBUG", "WARP"]
-
-
-def put_text(img, text, pos, scale=0.52, color=(255, 255, 255), thickness=1):
-    cv2.putText(img, text, pos, cv2.FONT_HERSHEY_SIMPLEX, scale, (0, 0, 0), thickness + 2)
-    cv2.putText(img, text, pos, cv2.FONT_HERSHEY_SIMPLEX, scale, color,     thickness)
+    diff = p2 - p1
+    t = (diff[0] * d2[1] - diff[1] * d2[0]) / cross
+    return p1 + t * d1
 
 
-def print_table_eval_score(image_path, score_info):
-    basename = os.path.basename(image_path)
-    if score_info is None:
-        print(f"[table-eval] {basename}: unavailable")
-        return
-    if "error" in score_info:
-        print(f"[table-eval] {basename}: {score_info['error']}")
-        return
+def offset_quad_edges(quad, offsets, image_shape):
+    pts = order_points(quad.reshape(4, 2)).astype(np.float64)
+    centroid = pts.mean(axis=0)
 
-    print(
-        f"[table-eval] {basename}  "
-        f"dots={score_info['dot_count']}  "
-        f"carpet={score_info['carpet_score']:.3f} "
-        f"(ang {score_info['carpet_mean_angle_deg']:.2f} deg  "
-        f"viol {score_info['carpet_mean_violation_px']:.1f}px)  "
-        f"table={score_info['table_score']:.3f} "
-        f"(ang {score_info['table_mean_angle_deg']:.2f} deg  "
-        f"abs {score_info['table_mean_distance_px']:.1f}px  "
-        f"asym {score_info['table_mean_weighted_distance_px']:.1f}px  "
-        f"outside {score_info['table_mean_outside_error_px']:.1f}px  "
-        f"inside {score_info['table_mean_inside_error_px']:.1f}px  "
-        f"ref {score_info['table_reference_source']})  "
-        f"overall={score_info['overall_score']:.3f}"
-    )
+    offset_lines = []
+    for i, offset in enumerate(offsets):
+        p1 = pts[i]
+        p2 = pts[(i + 1) % 4]
+        edge = p2 - p1
+        length = np.linalg.norm(edge)
+        if length < 1e-6:
+            return None
+
+        edge_dir = edge / length
+        normal = np.array([-edge_dir[1], edge_dir[0]])
+        mid = (p1 + p2) / 2
+
+        if np.dot(normal, mid - centroid) < 0:
+            normal = -normal
+
+        offset_lines.append((mid + normal * offset, edge_dir))
+
+    new_pts = []
+    for i in range(4):
+        p1, d1 = offset_lines[i]
+        p2, d2 = offset_lines[(i + 1) % 4]
+        pt = intersect_lines(p1, d1, p2, d2)
+        if pt is None:
+            return None
+        new_pts.append(pt)
+
+    h, w = image_shape[:2]
+    new_pts = np.array(new_pts, dtype=np.float64)
+    new_pts[:, 0] = np.clip(new_pts[:, 0], 0, w - 1)
+    new_pts[:, 1] = np.clip(new_pts[:, 1], 0, h - 1)
+    return np.int32(new_pts).reshape(-1, 1, 2)
 
 
-def build_views(image, params, image_path=None, eval_context=None):
-    table_quad, carpet_quad, mask, debug_data = detect_table(image, params)
-    view = resolve_view(image, params)
-    display_table_quad = table_quad
-    warped_table, warp_src = warp_table_view_consistent(image, display_table_quad, view)
-    score_info = None
+def model_offsets_by_view(approx_carpet, view):
+    pts = order_points(approx_carpet.reshape(4, 2)).astype(np.float64)
 
-    if eval_context is not None and image_path is not None:
-        try:
-            score_info = score_detected_quads(
-                image_path=image_path,
-                pred_carpet=carpet_quad,
-                pred_table=display_table_quad,
-                images_by_key=eval_context["images_by_key"],
-                annotations_by_image=eval_context["annotations_by_image"],
-            )
-        except Exception as exc:
-            score_info = {"error": str(exc)}
+    top_len = np.linalg.norm(pts[1] - pts[0])
+    right_len = np.linalg.norm(pts[2] - pts[1])
+    bottom_len = np.linalg.norm(pts[2] - pts[3])
+    left_len = np.linalg.norm(pts[3] - pts[0])
 
-    dot_quad = None
-    dot_centers = None
-    truth_table_quad = None
-    if score_info is not None and "error" not in score_info:
-        dot_quad = score_info.get("dot_quad")
-        dot_centers = score_info.get("dot_centers")
-        truth_table_quad = score_info.get("ref_table_quad")
+    long_side = (top_len + bottom_len) / 2
+    short_side = (left_len + right_len) / 2
+    if long_side <= 0 or short_side <= 0:
+        return None
 
-    def draw_quads(img, table_quad_override=None, include_dot_quad=False):
-        table_to_draw = display_table_quad if table_quad_override is None else table_quad_override
-        if include_dot_quad and dot_quad is not None:
-            cv2.polylines(img, [dot_quad], True, (255, 255, 255), 2)
-        if truth_table_quad is not None:
-            cv2.polylines(img, [truth_table_quad], True, (0, 255, 0), 2)
-        if table_to_draw is not None:
-            cv2.polylines(img, [table_to_draw],  True, (255,   0,   0), 2)
-        if carpet_quad is not None:
-            cv2.polylines(img, [carpet_quad], True, (0,   255, 255), 2)
-
-    def draw_offset_line(img, edge_info, key, color, thickness):
-        start, end = edge_info[key]
-        p1 = edge_info["p1"] + edge_info["normal"] * start
-        p2 = edge_info["p2"] + edge_info["normal"] * end
-        cv2.line(
-            img,
-            tuple(np.int32(np.round(p1))),
-            tuple(np.int32(np.round(p2))),
-            color,
-            thickness,
-        )
-
-    status = (f"border={params['border_expand']}  "
-            f"min_scan_scale={params['min_scan_scale']/100:.2f}  "
-            f"max_scan_scale={params['max_scan_scale']/100:.2f}  "
-            f"samples={params['n_samples']}  "
-            f"inlier={params['inlier_thresh']}")
-
-    # ── RESULT ─────────────────────────────────────────────────────────────────
-    result = image.copy()
-    draw_quads(result, include_dot_quad=True)
-    if dot_centers is not None:
-        for point in dot_centers:
-            px, py = int(round(point[0])), int(round(point[1]))
-            cv2.circle(result, (px, py), 7, (255, 0, 255), 2)
-            cv2.circle(result, (px, py), 2, (255, 255, 255), -1)
-    put_text(result, "VIEW: RESULT  |  Magenta=dots  White=dots quad  Green=truth table  Blue=pred table  Yellow=carpet quad", (10, 22))
-    put_text(result, status, (10, 44), scale=0.42, color=(200, 200, 200))
-    put_text(result, "V=view  N/P=img  S=save  Q=quit  |  table params are live in the controls window", (10, 64), scale=0.42)
-
-    # ── MASK ───────────────────────────────────────────────────────────────────
-    mask_bgr = cv2.cvtColor(mask, cv2.COLOR_GRAY2BGR)
-    draw_quads(mask_bgr)
-    put_text(mask_bgr, "VIEW: MASK  |  white=felt detected  Green=truth table  Blue=pred table  Yellow=carpet", (10, 22))
-    put_text(mask_bgr, status, (10, 44), scale=0.42, color=(200, 200, 200))
-
-    # ── EDGES ──────────────────────────────────────────────────────────────────
-    edges = image.copy()
-    if carpet_quad is not None:
-        ov = edges.copy()
-        cv2.fillPoly(ov, [carpet_quad], (180, 120, 40))
-        cv2.addWeighted(ov, 0.25, edges, 0.75, 0, edges)
-    if display_table_quad is not None:
-        ov2 = edges.copy()
-        cv2.fillPoly(ov2, [display_table_quad], (40, 40, 200))
-        cv2.addWeighted(ov2, 0.15, edges, 0.85, 0, edges)
-    draw_quads(edges)
-    put_text(edges, "VIEW: EDGES  |  carpet=brown fill  pred table=blue fill  truth table=green line", (10, 22))
-    put_text(edges, status, (10, 44), scale=0.42, color=(200, 200, 200))
-
-    # ── SCAN DEBUG ─────────────────────────────────────────────────────────────
-    scan_dbg = image.copy()
-
-    edge_colors = [(0, 200, 255), (255, 100, 0), (0, 255, 100), (200, 0, 255)]
-    for edge_idx, edge_info in enumerate(debug_data):
-        col = edge_colors[edge_idx % len(edge_colors)]
-        draw_offset_line(scan_dbg, edge_info, "scan_range", (0, 255, 0), 2)
-        draw_offset_line(scan_dbg, edge_info, "scan_limit", (0, 0, 255), 2)
-
-        p1 = edge_info["p1"]
-        p2 = edge_info["p2"]
-        mid = 0.5 * (p1 + p2)
-        scan_limit_mid = 0.5 * sum(edge_info["scan_limit"])
-        text_pt = tuple(np.int32(np.round(mid + edge_info["normal"] * (scan_limit_mid + 18))))
-        pred_start, pred_end = edge_info["min_range"]
-        scan_min_start, scan_min_end = edge_info["scan_range"]
-        scan_max_start, scan_max_end = edge_info["scan_limit"]
-        fit_mode = edge_info.get("fit_mode", "none")
-        fit_debug = edge_info.get("fit_debug", {})
-        parallel_support = fit_debug.get("parallel")
-        ray_support = fit_debug.get("rays")
-        needed_support = fit_debug.get("needed")
-        support_txt = ""
-        if parallel_support is not None and ray_support is not None and needed_support is not None:
-            support_txt = (
-                f"  h p{parallel_support['count']}"
-                f" r{ray_support['count']}"
-                f" req{needed_support}"
-            )
-        label = (
-            f"e{edge_idx} {fit_mode}  p {int(round(pred_start))}->{int(round(pred_end))}  "
-            f"s {scan_min_start}->{scan_min_end}/{scan_max_start}->{scan_max_end}"
-            f"{support_txt}"
-        )
-        put_text(scan_dbg, label, text_pt, scale=0.42, color=(235, 235, 235), thickness=1)
-
-        for (sample, hit) in edge_info["rays"]:
-            sx, sy = int(round(sample[0])), int(round(sample[1]))
-            cv2.circle(scan_dbg, (sx, sy), 2, col, -1)
-            if hit is not None:
-                hx, hy = int(round(hit[0])), int(round(hit[1]))
-                cv2.line(scan_dbg, (sx, sy), (hx, hy), col, 1)
-                cv2.circle(scan_dbg, (hx, hy), 3, (0, 255, 0), -1)
-    put_text(scan_dbg, "VIEW: SCAN DEBUG  |  rays=edge colors  green dots=transition hit", (10, 22))
-    put_text(scan_dbg, "scan min=green  scan max=red", (10, 44), scale=0.42, color=(220, 220, 220))
-    put_text(scan_dbg, status, (10, 66), scale=0.42, color=(200, 200, 200))
-    draw_quads(scan_dbg)
-
-    # ── WARP ───────────────────────────────────────────────────────────────────
-    warp_view = warped_table.copy()
-    put_text(warp_view, f"VIEW: WARP  |  canonical warp  |  classified={view}", (10, 22))
-    if warp_src is None:
-        put_text(warp_view, "No table quad available for warping", (10, 44), scale=0.48, color=(210, 210, 210))
+    if view == "top_down":
+        offsets = [
+            0.10 * short_side,
+            0.055 * long_side,
+            0.10 * short_side,
+            0.055 * long_side,
+        ]
+    elif view == "side":
+        offsets = [
+            0.07 * short_side,
+            0.055 * long_side,
+            0.18 * short_side,
+            0.065 * long_side,
+        ]
     else:
-        put_text(warp_view, "Ordered by view-aware rules from front / side / top_down", (10, 44), scale=0.42, color=(210, 210, 210))
+        offsets = [
+            0.07 * short_side,
+            0.045 * long_side,
+            0.18 * short_side,
+            0.045 * long_side,
+        ]
 
-    return (result, mask_bgr, edges, scan_dbg, warp_view), score_info
-
-
-def print_active_params(params):
-    print("Active params:")
-    for key in sorted(params):
-        print(f"  {key}: {format_param_for_display(key, params[key])}")
-
-
-# ══════════════════════════════════════════════════════════════════════════════
-# Trackbar helpers
-# ══════════════════════════════════════════════════════════════════════════════
-
-CONTROL_SPECS = [
-    {"param": "border_expand", "label": "border", "default": int(round(DEFAULTS["border_expand"])), "max": 200, "offset": 0},
-    {"param": "min_scan_scale", "label": "minScan", "default": int(round(DEFAULTS["min_scan_scale"])), "max": 300, "offset": 0},
-    {"param": "max_scan_scale", "label": "maxScan", "default": int(round(DEFAULTS["max_scan_scale"])), "max": 300, "offset": 0},
-    {"param": "inlier_thresh", "label": "inlier", "default": int(round(float(DEFAULTS["inlier_thresh"]) * 100.0)), "max": 2000, "offset": 0},
-]
-
-edge_label_prefix = {"top": "Top", "right": "Rgt", "bottom": "Bot", "left": "Lft"}
-gain_label_prefix = {
-    "depth_gain": "DepG",
-    "lateral_gain": "LatG",
-    "vertical_gain": "VerG",
-    "skew_gain": "SkwG",
-}
-
-for view in EDITABLE_RATIO_VIEWS:
-    view_prefix = "f" if view == "front" else "s"
-    for edge_name in EDGE_NAMES:
-        CONTROL_SPECS.append(
-            {
-                "param": ratio_param_key(view, edge_name, "start"),
-                "label": f"{view_prefix}{edge_label_prefix[edge_name]}S",
-                "default": int(round(DEFAULTS[ratio_param_key(view, edge_name, "start")])),
-                "max": RATIO_TRACKBAR_MAX,
-                "offset": 0,
-            }
-        )
-        CONTROL_SPECS.append(
-            {
-                "param": ratio_param_key(view, edge_name, "end"),
-                "label": f"{view_prefix}{edge_label_prefix[edge_name]}E",
-                "default": int(round(DEFAULTS[ratio_param_key(view, edge_name, "end")])),
-                "max": RATIO_TRACKBAR_MAX,
-                "offset": 0,
-            }
-        )
-    for suffix in GAIN_PARAM_SUFFIXES:
-        gain_name = f"{view}_{suffix}"
-        CONTROL_SPECS.append(
-            {
-                "param": gain_name,
-                "label": f"{view_prefix}{gain_label_prefix[suffix]}",
-                "default": int(round(DEFAULTS[gain_name] + 200)),
-                "max": 400,
-                "offset": 200,
-            }
-        )
+    return offsets
 
 
-def print_control_legend():
-    print("Controls legend:")
-    for spec in CONTROL_SPECS:
-        print(f"  {spec['label']:<8} -> {spec['param']}")
+def frequency_profile_for_view(view, edge_index=None):
+    profile = {
+        "palette_fraction": 0.24,
+        "palette_max_px": 60,
+        "smooth_window": 7,
+        "baseline_min": 0.28,
+        "stable_fraction": 0.08,
+        "stable_min_px": 5,
+        "stable_max_px": 14,
+        "search_start_fraction": 0.10,
+        "search_end_fraction": 0.95,
+        "drop_min": 0.10,
+        "drop_fraction": 0.18,
+        "before_min": 0.35,
+        "after_min": 0.55,
+        "early_weight": 0.05,
+        "search_scale": 1.22,
+        "upper_scale": 1.28,
+        "miss_fraction": 0.08,
+        "miss_min_px": 4,
+    }
+
+    if view == "top_down":
+        profile.update({
+            "palette_fraction": 0.34,
+            "palette_max_px": 70,
+            "smooth_window": 5,
+            "baseline_min": 0.24,
+            "search_scale": 1.12,
+            "upper_scale": 1.14,
+            "miss_fraction": 0.06,
+        })
+    elif view == "front":
+        profile.update({
+            "palette_fraction": 0.18,
+            "palette_max_px": 45,
+            "search_start_fraction": 0.09,
+            "search_end_fraction": 0.88,
+            "upper_scale": 1.20,
+        })
+    elif view == "side":
+        profile.update({
+            "palette_fraction": 0.14,
+            "palette_max_px": 38,
+            "baseline_min": 0.24,
+            "stable_fraction": 0.06,
+            "search_start_fraction": 0.07,
+            "search_end_fraction": 0.78,
+            "drop_min": 0.08,
+            "drop_fraction": 0.14,
+            "before_min": 0.30,
+            "after_min": 0.50,
+            "early_weight": 0.09,
+            "search_scale": 1.05,
+            "upper_scale": 1.16,
+            "miss_fraction": 0.06,
+        })
+
+    if view in ("front", "side") and edge_index == 2:
+        profile.update({
+            "search_scale": 0.92 if view == "side" else 1.00,
+            "upper_scale": 0.82 if view == "side" else 0.95,
+            "early_weight": 0.12 if view == "side" else 0.07,
+        })
+
+    return profile
 
 
-def create_controls():
-    cv2.namedWindow(CTRL_WINDOW, cv2.WINDOW_NORMAL)
-    cv2.resizeWindow(CTRL_WINDOW, 760, 900)
+def color_frequency_key(hsv_pixel):
+    h_val, s_val, v_val = [int(x) for x in hsv_pixel]
 
-    for spec in CONTROL_SPECS:
-        cv2.createTrackbar(
-            spec["label"],
-            CTRL_WINDOW,
-            spec["default"],
-            spec["max"],
-            lambda x: None,
-        )
+    if v_val < 70 and s_val < 120:
+        return ("dark", v_val // 18)
+
+    if s_val < 75:
+        return ("gray", v_val // 24)
+
+    return ("hsv", h_val // 10, s_val // 32, v_val // 32)
 
 
-def read_params():
-    p = DEFAULTS.copy()
+def collect_edge_palette(hsv, p1, p2, normal, max_offset, n_samples=70):
+    h_img, w_img = hsv.shape[:2]
+    counts = {}
+    total = 0
 
-    for spec in CONTROL_SPECS:
-        raw_value = cv2.getTrackbarPos(spec["label"], CTRL_WINDOW)
-        if spec["param"] == "inlier_thresh":
-            p[spec["param"]] = raw_value / 100.0
-        else:
-            p[spec["param"]] = raw_value - spec["offset"]
+    palette_stop = max(8, int(max_offset))
+    for j in range(n_samples):
+        t = j / max(n_samples - 1, 1)
+        sample = p1 + t * (p2 - p1)
+        for step in range(2, palette_stop + 1):
+            probe = sample + normal * step
+            px, py = int(round(probe[0])), int(round(probe[1]))
+            if px < 0 or py < 0 or px >= w_img or py >= h_img:
+                continue
 
-    p["n_samples"] = DEFAULTS["n_samples"]
-    return p
+            h_val, s_val, v_val = hsv[py, px]
+            if v_val > 235 and s_val < 60:
+                continue
 
+            key = color_frequency_key(hsv[py, px])
+            counts[key] = counts.get(key, 0) + 1
+            total += 1
 
-# ══════════════════════════════════════════════════════════════════════════════
-# Image collection
-# ══════════════════════════════════════════════════════════════════════════════
+    if total == 0:
+        return set()
 
-def collect_images(args):
-    exts = ("*.jpg", "*.jpeg", "*.png", "*.bmp", "*.webp")
-    if not args:
-        paths = []
-        for e in exts:
-            paths += glob.glob(e)
-        return sorted(paths)
-    if len(args) == 1 and os.path.isdir(args[0]):
-        paths = []
-        for e in exts:
-            paths += glob.glob(os.path.join(args[0], e))
-        return sorted(paths)
-    return [a for a in args if os.path.isfile(a)]
+    sorted_counts = sorted(counts.items(), key=lambda item: item[1], reverse=True)
+    palette = set()
+    covered = 0
 
-
-# ══════════════════════════════════════════════════════════════════════════════
-# Main loop
-# ══════════════════════════════════════════════════════════════════════════════
-
-def main():
-    image_paths = collect_images(sys.argv[1:])
-    if not image_paths:
-        print("No images found. Pass a folder or filenames as arguments.")
-        sys.exit(1)
-
-    params = DEFAULTS.copy()
-    print(f"Found {len(image_paths)} image(s).")
-    print("Using the main viewer window plus a controls window for table params.")
-    print("Keys: V=cycle view  N/P=next/prev  S=save  Q=quit")
-    print_active_params(params)
-    print_control_legend()
-
-    eval_context = None
-    if os.path.isfile(TABLE_EVAL_COCO_PATH):
-        try:
-            images_by_key, annotations_by_image, _ = load_coco_annotations(TABLE_EVAL_COCO_PATH)
-            eval_context = {
-                "images_by_key": images_by_key,
-                "annotations_by_image": annotations_by_image,
-            }
-            print(f"Loaded table-eval dots from {TABLE_EVAL_COCO_PATH}")
-        except Exception as exc:
-            print(f"[table-eval] Failed to load {TABLE_EVAL_COCO_PATH}: {exc}")
-    else:
-        print(f"[table-eval] COCO file not found: {TABLE_EVAL_COCO_PATH}")
-
-    create_controls()
-    cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
-    cv2.resizeWindow(WINDOW, 1280, 720)
-
-    img_idx     = 0
-    view_idx    = 0
-    views       = None
-    image       = cv2.imread(image_paths[0])
-    pending_score_print = True
-
-    while True:
-        current_params = read_params()
-        if current_params != params:
-            params = current_params
-            views = None
-            pending_score_print = True
-
-        if views is None:
-            views, score_info = build_views(
-                image,
-                params,
-                image_path=image_paths[img_idx],
-                eval_context=eval_context,
-            )
-            if pending_score_print:
-                print_table_eval_score(image_paths[img_idx], score_info)
-                pending_score_print = False
-
-        display = views[view_idx]
-        title   = (f"[{img_idx+1}/{len(image_paths)}] "
-                   f"{os.path.basename(image_paths[img_idx])} — {VIEW_NAMES[view_idx]}")
-        cv2.setWindowTitle(WINDOW, title)
-        cv2.imshow(WINDOW, display)
-
-        key = cv2.waitKey(30) & 0xFF
-
-        if key in (ord('q'), 27):
+    for key, count in sorted_counts:
+        if count / total < 0.008 and len(palette) >= 6:
+            break
+        palette.add(key)
+        covered += count
+        if covered / total >= 0.88 or len(palette) >= 16:
             break
 
-        elif key == ord('v'):
-            view_idx = (view_idx + 1) % len(VIEW_NAMES)
-
-        elif key in (ord('n'), 83):
-            img_idx     = (img_idx + 1) % len(image_paths)
-            image       = cv2.imread(image_paths[img_idx])
-            views       = None
-            pending_score_print = True
-            print(f"[{img_idx+1}/{len(image_paths)}] {os.path.basename(image_paths[img_idx])}")
-
-        elif key in (ord('p'), 81):
-            img_idx     = (img_idx - 1) % len(image_paths)
-            image       = cv2.imread(image_paths[img_idx])
-            views       = None
-            pending_score_print = True
-            print(f"[{img_idx+1}/{len(image_paths)}] {os.path.basename(image_paths[img_idx])}")
-
-        elif key == ord('s'):
-            fname = (f"save_{os.path.splitext(os.path.basename(image_paths[img_idx]))[0]}"
-                     f"_{VIEW_NAMES[view_idx].replace(' ', '_')}.png")
-            cv2.imwrite(fname, views[view_idx])
-            print(f"Saved: {fname}")
-
-    cv2.destroyAllWindows()
+    return palette
 
 
-if __name__ == "__main__":
-    main()
+def key_matches_palette(key, palette):
+    if key in palette:
+        return True
+
+    kind = key[0]
+    if kind not in ("dark", "gray"):
+        return False
+
+    key_level = key[1]
+    for palette_key in palette:
+        if palette_key[0] == kind and abs(palette_key[1] - key_level) <= 1:
+            return True
+
+    return False
+
+
+def distance_color_counts(hsv, p1, p2, normal, max_offset, n_samples):
+    h_img, w_img = hsv.shape[:2]
+    counts_by_step = []
+
+    for step in range(1, max_offset + 1):
+        counts = {}
+        total = 0
+
+        for j in range(n_samples):
+            t = j / max(n_samples - 1, 1)
+            sample = p1 + t * (p2 - p1)
+            probe = sample + normal * step
+            px, py = int(round(probe[0])), int(round(probe[1]))
+            if px < 0 or py < 0 or px >= w_img or py >= h_img:
+                continue
+
+            h_val, s_val, v_val = hsv[py, px]
+            if v_val > 235 and s_val < 60:
+                continue
+
+            key = color_frequency_key(hsv[py, px])
+            counts[key] = counts.get(key, 0) + 1
+            total += 1
+
+        counts_by_step.append((counts, total))
+
+    return counts_by_step
+
+
+def dominant_palette_from_band(counts_by_step, start_step, end_step):
+    counts = {}
+    total = 0
+
+    for step in range(start_step, end_step + 1):
+        if step < 1 or step > len(counts_by_step):
+            continue
+        step_counts, step_total = counts_by_step[step - 1]
+        total += step_total
+        for key, count in step_counts.items():
+            counts[key] = counts.get(key, 0) + count
+
+    if total == 0:
+        return set()
+
+    palette = set()
+    covered = 0
+    for key, count in sorted(counts.items(), key=lambda item: item[1], reverse=True):
+        palette.add(key)
+        covered += count
+        if len(palette) >= 4 or covered / total >= 0.75:
+            break
+
+    return palette
+
+
+def palette_ratio_for_step(counts, total, palette):
+    if total == 0:
+        return 0.0
+
+    matching = 0
+    for key, count in counts.items():
+        if key_matches_palette(key, palette):
+            matching += count
+
+    return matching / total
+
+
+def dominant_key_matches_palette(counts, palette):
+    if not counts:
+        return False
+    dominant_key = max(counts.items(), key=lambda item: item[1])[0]
+    return key_matches_palette(dominant_key, palette)
+
+
+def smooth_values(values, window_size=5):
+    if not values:
+        return []
+
+    radius = window_size // 2
+    smoothed = []
+    for idx in range(len(values)):
+        start = max(0, idx - radius)
+        end = min(len(values), idx + radius + 1)
+        smoothed.append(float(np.mean(values[start:end])))
+
+    return smoothed
+
+
+def first_stable_frequency_change(counts_by_step, expected_offset, min_offset,
+                                  view="unknown", edge_index=None):
+    max_offset = len(counts_by_step)
+    if max_offset < 8:
+        return None
+
+    profile = frequency_profile_for_view(view, edge_index)
+    band_start = 2
+    band_end = min(
+        max_offset,
+        max(
+            8,
+            min(
+                int(profile["palette_max_px"]),
+                int(expected_offset * profile["palette_fraction"]),
+            ),
+        ),
+    )
+    reference_palette = dominant_palette_from_band(counts_by_step, band_start, band_end)
+    if not reference_palette:
+        return None
+
+    ratios = [
+        palette_ratio_for_step(counts, total, reference_palette)
+        for counts, total in counts_by_step
+    ]
+    smoothed = smooth_values(ratios, window_size=int(profile["smooth_window"]))
+
+    baseline_slice = smoothed[band_start - 1:band_end]
+    baseline = float(np.median(baseline_slice)) if baseline_slice else 0.0
+    if baseline < profile["baseline_min"]:
+        return None
+
+    stable_window = max(
+        int(profile["stable_min_px"]),
+        min(
+            int(profile["stable_max_px"]),
+            int(expected_offset * profile["stable_fraction"]),
+        ),
+    )
+    search_start = max(
+        band_end + 1,
+        int(min_offset),
+        int(expected_offset * profile["search_start_fraction"]),
+    )
+    search_end = min(
+        max_offset - stable_window + 1,
+        max(
+            search_start + stable_window,
+            int(expected_offset * profile["search_end_fraction"]),
+        ),
+    )
+
+    best_step = None
+    best_score = -float("inf")
+    min_drop = max(profile["drop_min"], baseline * profile["drop_fraction"])
+
+    for step in range(search_start, search_end + 1):
+        before = smoothed[max(0, step - stable_window - 1):step - 1]
+        after = smoothed[step - 1:step - 1 + stable_window]
+        if len(before) < max(3, stable_window // 2) or len(after) < stable_window:
+            continue
+
+        avg_before = float(np.mean(before))
+        avg_after = float(np.mean(after))
+        drop = avg_before - avg_after
+
+        reference_before = 0
+        non_reference_after = 0
+        for check_step in range(max(1, step - stable_window), step):
+            counts, _ = counts_by_step[check_step - 1]
+            if dominant_key_matches_palette(counts, reference_palette):
+                reference_before += 1
+
+        for check_step in range(step, step + stable_window):
+            counts, _ = counts_by_step[check_step - 1]
+            if not dominant_key_matches_palette(counts, reference_palette):
+                non_reference_after += 1
+
+        reference_before_ratio = reference_before / stable_window
+        non_reference_after_ratio = non_reference_after / stable_window
+
+        if avg_before < baseline * 0.45:
+            continue
+        if drop < min_drop:
+            continue
+        if non_reference_after_ratio < profile["after_min"]:
+            continue
+        if reference_before_ratio < profile["before_min"]:
+            continue
+
+        early_bonus = 1.0 - (step / max(search_end, 1))
+        score = (
+            drop
+            + 0.20 * non_reference_after_ratio
+            + 0.10 * reference_before_ratio
+            + profile["early_weight"] * early_bonus
+        )
+
+        if score > best_score:
+            best_score = score
+            best_step = step
+
+    if best_step is None:
+        return None
+
+    return float(max(search_start, best_step - 1))
+
+
+def offset_from_color_frequency(hsv, p1, p2, normal, expected_offset,
+                                min_offset, n_samples=70,
+                                cut_on_frequency_change=False,
+                                view="unknown", edge_index=None):
+    h_img, w_img = hsv.shape[:2]
+    profile = frequency_profile_for_view(view, edge_index)
+    palette_limit = expected_offset
+    if cut_on_frequency_change:
+        palette_limit = max(
+            8,
+            min(
+                profile["palette_max_px"],
+                expected_offset * profile["palette_fraction"],
+            ),
+        )
+
+    palette = collect_edge_palette(
+        hsv,
+        p1,
+        p2,
+        normal,
+        palette_limit,
+        n_samples=n_samples,
+    )
+    if not palette:
+        return expected_offset
+
+    lower_limit = max(2, int(min_offset))
+    upper_limit = max(lower_limit + 2, int(expected_offset * profile["upper_scale"]))
+    if cut_on_frequency_change:
+        search_limit = max(
+            lower_limit + 24,
+            int(expected_offset * profile["search_scale"]),
+        )
+    else:
+        search_limit = max(
+            int(expected_offset * profile["search_scale"]),
+            int(expected_offset + 8),
+        )
+    miss_limit = max(
+        int(profile["miss_min_px"]),
+        int(expected_offset * profile["miss_fraction"]),
+    )
+
+    if cut_on_frequency_change:
+        counts_by_step = distance_color_counts(
+            hsv,
+            p1,
+            p2,
+            normal,
+            search_limit,
+            n_samples,
+        )
+        change_offset = first_stable_frequency_change(
+            counts_by_step,
+            expected_offset,
+            lower_limit,
+            view=view,
+            edge_index=edge_index,
+        )
+        if change_offset is not None:
+            return float(np.clip(change_offset, lower_limit, upper_limit))
+
+    offsets = []
+    for j in range(n_samples):
+        t = j / max(n_samples - 1, 1)
+        sample = p1 + t * (p2 - p1)
+        last_match = None
+        misses = 0
+        seen_table = False
+
+        for step in range(1, search_limit + 1):
+            probe = sample + normal * step
+            px, py = int(round(probe[0])), int(round(probe[1]))
+            if px < 0 or py < 0 or px >= w_img or py >= h_img:
+                break
+
+            key = color_frequency_key(hsv[py, px])
+            if key_matches_palette(key, palette):
+                last_match = step
+                misses = 0
+                if step >= lower_limit:
+                    seen_table = True
+                continue
+
+            if step < lower_limit:
+                continue
+
+            misses += 1
+            if seen_table and misses >= miss_limit:
+                break
+
+        if last_match is not None:
+            offsets.append(float(last_match))
+
+    if len(offsets) < max(5, n_samples // 5):
+        return expected_offset
+
+    offset = float(np.median(offsets))
+    return float(np.clip(offset, lower_limit, upper_limit))
+
+
+def estimate_table_quad_by_view(image, approx_carpet, view, scan_quad=None):
+    offsets = model_offsets_by_view(approx_carpet, view)
+    if offsets is None:
+        return scan_quad
+
+    if hasattr(image, "shape") and len(image.shape) >= 2:
+        image_shape = image.shape
+    else:
+        image_shape = image
+
+    if not hasattr(image, "shape") or len(image.shape) < 3:
+        model_quad = offset_quad_edges(approx_carpet, offsets, image_shape)
+        return model_quad if model_quad is not None else scan_quad
+
+    hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+    pts = order_points(approx_carpet.reshape(4, 2)).astype(np.float64)
+    centroid = pts.mean(axis=0)
+    refined_offsets = []
+
+    for i, expected_offset in enumerate(offsets):
+        p1 = pts[i]
+        p2 = pts[(i + 1) % 4]
+        edge = p2 - p1
+        length = np.linalg.norm(edge)
+        if length < 1e-6:
+            refined_offsets.append(expected_offset)
+            continue
+
+        edge_dir = edge / length
+        normal = np.array([-edge_dir[1], edge_dir[0]])
+        mid = (p1 + p2) / 2
+        if np.dot(normal, mid - centroid) < 0:
+            normal = -normal
+
+        cut_on_change = view in ("front", "side") and i == 2
+        refined_offsets.append(
+            offset_from_color_frequency(
+                hsv,
+                p1,
+                p2,
+                normal,
+                expected_offset,
+                min_offset=max(4, expected_offset * 0.12),
+                cut_on_frequency_change=cut_on_change,
+                view=view,
+                edge_index=i,
+            )
+        )
+
+    color_quad = offset_quad_edges(approx_carpet, refined_offsets, image_shape)
+    return color_quad if color_quad is not None else scan_quad
+
+
+def order_points(pts):
+    pts = pts.astype("float32")
+    center = pts.mean(axis=0)
+    angles = np.arctan2(pts[:, 1] - center[1], pts[:, 0] - center[0])
+    sorted_idx = np.argsort(angles)
+    pts = pts[sorted_idx]
+    sums = pts.sum(axis=1)
+    tl_idx = np.argmin(sums)
+    pts = np.roll(pts, -tl_idx, axis=0)
+    return pts
+
+
+def warp_table(image, table_quad):
+    pts = table_quad.reshape(4, 2)
+    rect = order_points(pts)
+
+    max_width = 1000
+    max_height = 500
+
+    dst = np.array([
+        [0, max_height - 1],
+        [0, 0],
+        [max_width - 1, 0],
+        [max_width - 1, max_height - 1],
+    ], dtype="float32")
+
+    transform = cv2.getPerspectiveTransform(rect, dst)
+    warped = cv2.warpPerspective(image, transform, (max_width, max_height))
+
+    return warped

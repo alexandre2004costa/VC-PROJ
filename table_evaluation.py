@@ -4,7 +4,7 @@ import os
 import cv2
 import numpy as np
 
-from table_detect import DEFAULTS, detect_table
+from table_logic import DEFAULTS, detect_table
 from table_eval_core import (
     DEFAULT_COCO_PATH,
     load_coco_annotations,
@@ -73,7 +73,7 @@ def evaluate_image(image_path, images_by_key, annotations_by_image, debug_dir, p
     if image is None:
         raise ValueError(f"Failed to load image: {image_path}")
 
-    pred_table, pred_carpet, _, _, _ = detect_table(image.copy(), params)
+    pred_table, pred_carpet, _, _ = detect_table(image.copy(), params)
     score_info = score_detected_quads(
         image_path=image_path,
         pred_carpet=pred_carpet,

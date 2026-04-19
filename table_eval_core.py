@@ -8,7 +8,7 @@ import cv2
 import numpy as np
 
 from split_images_by_view import classify_image_path, extract_view_features
-from table import order_points
+from table_logic import order_points
 
 
 DEFAULT_COCO_PATH = "original/_annotations.coco.json"
@@ -1438,7 +1438,7 @@ def parse_args():
 def main():
     args = parse_args()
 
-    from table_detect import DEFAULTS as DETECT_DEFAULTS, detect_table
+    from table_logic import DEFAULTS as DETECT_DEFAULTS, detect_table
 
     params = DETECT_DEFAULTS.copy()
     params.update(load_eval_params(args.params_json))

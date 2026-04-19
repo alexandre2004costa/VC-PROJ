@@ -6,7 +6,7 @@ import cv2
 import numpy as np
 import optuna
 
-from table_detect import DEFAULTS, detect_carpet_quad
+from table_logic import DEFAULTS, detect_carpet_quad
 from table_eval_core import (
     DEFAULT_COCO_PATH,
     MIN_DOT_POINTS,
@@ -145,7 +145,7 @@ def suggest_carpet_params(trial):
     params["felt_upper_v"] = trial.suggest_int("felt_upper_v", 180, 255)
     params["felt_close_kernel"] = trial.suggest_int("felt_close_kernel", 3, 31, step=2)
     params["felt_open_kernel"] = trial.suggest_int("felt_open_kernel", 3, 15, step=2)
-    # These are later divided by 100.0 in table_detect.py, so 0.01 search steps
+    # These are later divided by 100.0 in table_logic.py, so 0.01 search steps
     # here allow Optuna to explore two decimal places safely.
     params["contour_area_min_pct"] = trial.suggest_float("contour_area_min_pct", 5.0, 20.0, step=0.01)
     params["contour_area_max_pct"] = trial.suggest_float("contour_area_max_pct", 60.0, 95.0, step=0.01)
@@ -350,7 +350,7 @@ def main():
     seed_params = build_seed_params()
     if not study_has_matching_params(study, seed_params):
         study.enqueue_trial(seed_params)
-        print("Seeded one trial with current table_detect.DEFAULTS values")
+        print("Seeded one trial with current table_logic.DEFAULTS values")
 
     def objective(trial):
         params = suggest_carpet_params(trial)
