@@ -20,7 +20,6 @@ Usage:
 
 import cv2
 import numpy as np
-from split_images_by_view import build_felt_mask, classify_image_view
 
 RATIO_TRACKBAR_SCALE = 100
 RATIO_TRACKBAR_MAX   = 400
@@ -35,6 +34,162 @@ RAY_OVERRIDE_MEAN_DIST_MARGIN = 0.35
 BAND_GUARD_PX = 1.0
 CONTOUR_QUAD_FILL_RATIO_MIN = 0.95
 CONTOUR_REFINED_TO_GUIDE_AREA_RATIO_MAX = 1.12
+
+
+def build_felt_mask(image):
+    # A mesa do dataset tem felt azul. Isolamos primeiro esses tons para
+    # tornar a geometria da mesa mais estável.
+    hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+    mask = cv2.inRange(hsv, np.array([80, 35, 45]), np.array([112, 255, 255]))
+
+    kernel = np.ones((9, 9), np.uint8)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel, iterations=2)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel, iterations=1)
+    return mask
+
+
+def largest_contour(mask):
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        return None
+    return max(contours, key=cv2.contourArea)
+
+
+def long_side_angle(rect):
+    (_, _), (width, height), angle = rect
+    if width < height:
+        angle += 90
+    angle = abs(angle) % 180
+    if angle > 90:
+        angle = 180 - angle
+    return angle
+
+
+def line_orientation_ratios(mask, min_line_length):
+    edges = cv2.Canny(mask, 50, 150)
+    lines = cv2.HoughLinesP(
+        edges,
+        1,
+        np.pi / 180,
+        threshold=80,
+        minLineLength=min_line_length,
+        maxLineGap=30,
+    )
+    if lines is None:
+        return 0.0, 0.0, 0.0
+
+    angles = []
+    for line in lines[:, 0]:
+        x1, y1, x2, y2 = line
+        dx = x2 - x1
+        dy = y2 - y1
+        length = (dx * dx + dy * dy) ** 0.5
+        if length < min_line_length:
+            continue
+
+        angle = abs(np.degrees(np.arctan2(dy, dx)))
+        if angle > 90:
+            angle = 180 - angle
+        angles.append(angle)
+
+    if not angles:
+        return 0.0, 0.0, 0.0
+
+    angles = np.array(angles)
+    horizontal = float(np.mean(angles < 12))
+    vertical = float(np.mean(angles > 78))
+    diagonal = float(np.mean((angles >= 12) & (angles <= 78)))
+    return horizontal, vertical, diagonal
+
+
+def extract_view_features_from_image(image):
+    image_h, image_w = image.shape[:2]
+    mask = build_felt_mask(image)
+    contour = largest_contour(mask)
+    if contour is None:
+        return None
+
+    contour_area = cv2.contourArea(contour)
+    if contour_area <= 0:
+        return None
+
+    x, y, width, height = cv2.boundingRect(contour)
+    rect = cv2.minAreaRect(contour)
+    (_, _), (rect_w, rect_h), _ = rect
+    long_side = max(rect_w, rect_h)
+    short_side = min(rect_w, rect_h)
+
+    moments = cv2.moments(contour)
+    center_y = moments["m01"] / moments["m00"] if moments["m00"] else y + height / 2
+    perimeter = cv2.arcLength(contour, True)
+    approx = cv2.approxPolyDP(contour, 0.02 * perimeter, True)
+    horizontal, vertical, diagonal = line_orientation_ratios(
+        mask,
+        min(image_w, image_h) // 8,
+    )
+
+    return {
+        "area_ratio": contour_area / (image_w * image_h),
+        "aspect_ratio": long_side / short_side if short_side else 0.0,
+        "extent": contour_area / (width * height),
+        "top": y / image_h,
+        "bottom": (y + height) / image_h,
+        "center_y": center_y / image_h,
+        "angle": long_side_angle(rect),
+        "approx_points": len(approx),
+        "horizontal_lines": horizontal,
+        "vertical_lines": vertical,
+        "diagonal_lines": diagonal,
+    }
+
+
+def classify_view(features):
+    if features is None:
+        return "unknown"
+
+    is_top_down_strong = (
+        features["extent"] >= 0.85
+        and features["horizontal_lines"] >= 0.70
+        and features["diagonal_lines"] <= 0.15
+    )
+    is_top_down_compact = (
+        features["extent"] >= 0.93
+        and 1.75 <= features["aspect_ratio"] <= 2.25
+        and features["horizontal_lines"] >= 0.65
+        and features["diagonal_lines"] <= 0.08
+        and features["approx_points"] <= 6
+    )
+    if is_top_down_strong or is_top_down_compact:
+        return "top_down"
+
+    is_side_by_shape = (
+        features["area_ratio"] < 0.39
+        and features["aspect_ratio"] >= 2.50
+    )
+    is_side_by_position = (
+        features["area_ratio"] < 0.39
+        and features["extent"] < 0.70
+        and features["center_y"] > 0.52
+    )
+    is_side_by_diagonals = (
+        features["area_ratio"] < 0.39
+        and features["top"] > 0.18
+        and features["diagonal_lines"] > 0.70
+    )
+    is_side_by_low_crop = (
+        features["area_ratio"] < 0.20
+        and features["center_y"] > 0.70
+        and features["bottom"] > 0.88
+        and features["extent"] < 0.72
+    )
+    if is_side_by_shape or is_side_by_position or is_side_by_diagonals or is_side_by_low_crop:
+        return "side"
+
+    return "front"
+
+
+def classify_image_view(image):
+    return classify_view(extract_view_features_from_image(image))
 
 # ── Physical table constants (standard 9-ft pool table) ───────────────────────
 # All measurements in mm. Adjust if you're shooting a different table size.
@@ -175,6 +330,57 @@ DEFAULTS.update({
     "front_top_start": 35,
     "front_vertical_gain": -71
 })
+
+BASE_TABLE_PARAMS = {
+    "border_expand": 30,
+    "min_scan_scale": 15,
+    "max_scan_scale": 150,
+    "n_samples": 40,
+    "inlier_thresh": 2,
+}
+
+TABLE_PARAMS_BY_VIEW = {
+    "front": {},
+    "side": {
+        "border_expand": 42,
+        "min_scan_scale": 8,
+        "max_scan_scale": 220,
+        "n_samples": 80,
+        "inlier_thresh": 4,
+    },
+    "top_down": {
+        "border_expand": 24,
+        "min_scan_scale": 5,
+        "max_scan_scale": 120,
+        "n_samples": 70,
+        "inlier_thresh": 2,
+    },
+}
+
+
+def normalize_detect_table_params(params=None):
+    normalized = DEFAULTS.copy()
+    normalized.update(BASE_TABLE_PARAMS)
+    if params:
+        normalized.update(params)
+    return normalized
+
+
+def table_params_for_view(view, overrides=None):
+    params = normalize_detect_table_params()
+    params.update(TABLE_PARAMS_BY_VIEW.get(view, {}))
+    if view is not None:
+        params["view"] = view
+    if overrides:
+        params.update(overrides)
+    return params
+
+
+def table_params_for_image(image, overrides=None):
+    view = overrides.get("view") if overrides is not None else None
+    if view in (None, "unknown", "custom"):
+        view = classify_image_view(image)
+    return table_params_for_view(view, overrides=overrides)
 
 #  0.83783 Params = [border_expand: 105, max_scan_scale: 1.06, min_scan_scale: 0.13, inlier_thresh: 3.86, front_bottom_end: 0.51, front_bottom_start: 0.35, front_depth_gain: -0.3799999999999999, front_lateral_gain: -0.42999999999999994, front_left_end: 0.66, front_left_start: 1.82, front_right_end: 1.85, front_right_start: 1.83, front_skew_gain: 1.0000000000000002, front_top_end: 0.32, front_top_start: 0.05, front_vertical_gain: 0.28, side_bottom_end: 1.49, side_bottom_start: 1.5, side_depth_gain: -0.18999999999999995, side_lateral_gain: 0.15000000000000013, side_left_end: 0.9900000000000001, side_left_start: 0.78, side_right_end: 1.34, side_right_start: 1.1500000000000001, side_skew_gain: 0.020000000000000018, side_top_end: 0.24, side_top_start: 0.14, side_vertical_gain: -0.8499999999999999]
 # 873 Params = [border_expand: 69, max_scan_scale: 1.17, min_scan_scale: 0.16, inlier_thresh: 8.86, front_bottom_end: 0.6000000000000001, front_bottom_start: 0.49, front_depth_gain: 0.24, front_lateral_gain: 0.33000000000000007, front_left_end: 0.52, front_left_start: 1.2400000000000002, front_right_end: 2.9699999999999998, front_right_start: 2.18, front_skew_gain: 0.13000000000000012, front_top_end: 0.11, front_top_start: 0.13, front_vertical_gain: 0.30000000000000004, side_bottom_end: 0.9199999999999999, side_bottom_start: 3.7300000000000004, side_depth_gain: -0.3999999999999999, side_lateral_gain: -0.3699999999999999, side_left_end: 0.5, side_left_start: 1.7000000000000002, side_right_end: 1.98, side_right_start: 0.47, side_skew_gain: 0.020000000000000018, side_top_end: 0.43, side_top_start: 0.21000000000000002, side_vertical_gain: 0.52]
@@ -1002,7 +1208,8 @@ def contour_to_quad(contour, params=None):
     return np.int32(refined_quad).reshape(-1, 1, 2)
 
 
-def detect_carpet_quad(image, params):
+def detect_carpet_quad(image, params=None):
+    params = normalize_detect_table_params(params)
     hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
 
     lower_blue = np.array([
@@ -1077,21 +1284,22 @@ def detect_carpet_quad(image, params):
     quad_ordered = order_points(quad.reshape(-1, 2)).astype(np.int32)
     return quad_ordered, mask
 
-def detect_table(image, params):
+def detect_table(image, params=None):
+    params = normalize_detect_table_params(params)
     view = resolve_view(image, params)
     quad_ordered, mask = detect_carpet_quad(image, params)
     if quad_ordered is None:
-        return None, None, None, None, None, None
+        return None, None, None, None
     
 
     scan_quad, debug_rays = detect_table_edges(
         image, quad_ordered,
         view             = view,
         params           = params,
-        n_samples        = params['n_samples'],
-        inlier_thresh_px = params['inlier_thresh'],
-        min_scan_scale   = params['min_scan_scale'] / 100.0,
-        max_scan_scale   = params['max_scan_scale'] / 100.0,
+        n_samples        = params.get("n_samples", DEFAULTS["n_samples"]),
+        inlier_thresh_px = params.get("inlier_thresh", DEFAULTS["inlier_thresh"]),
+        min_scan_scale   = params.get("min_scan_scale", DEFAULTS["min_scan_scale"]) / 100.0,
+        max_scan_scale   = params.get("max_scan_scale", DEFAULTS["max_scan_scale"]) / 100.0,
     )
 
     if scan_quad is not None and view=="front":
@@ -1114,7 +1322,10 @@ def detect_table(image, params):
         model_quad = scan_quad
 
     if model_quad is None:
-        model_quad = expand_polygon(quad_ordered, params['border_expand'])
+        model_quad = expand_polygon(
+            quad_ordered,
+            params.get("border_expand", DEFAULTS["border_expand"]),
+        )
 
     final_quad = model_quad
     if scan_quad is not None:
