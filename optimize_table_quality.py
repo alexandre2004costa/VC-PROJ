@@ -21,18 +21,20 @@ from table_eval_core import (
     score_detected_quads,
 )
 from table_evaluation import save_debug_overlay
+from split_images_by_view import classify_image_path
 
 
 IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".bmp", ".webp")
 DEFAULT_IMAGES_DIR = "original" if Path("original").is_dir() else "new"
-DEFAULT_STUDY_NAME = "table_overall_quality"
+DEFAULT_STUDY_NAME = "table_front_quality"
 DEFAULT_STORAGE = "sqlite:///table_quality_optuna.db"
-DEFAULT_BEST_PARAMS_OUT = "output/best_table_quality_params.json"
+DEFAULT_BEST_PARAMS_OUT = "output/best_front_table_quality_params.json"
 DEFAULT_CARPET_PARAMS_CANDIDATES = (
     "output/best_carpet_detection_params_99.json",
     "output/best_carpet_detection_params.json",
 )
 DEFAULT_TARGET_SCORE = "table"
+DEFAULT_VIEW_FILTER = "front"
 DEFAULT_SCORE_CAP = 0.97
 DEFAULT_LOW_SCORE_GAMMA = 3.0
 DEFAULT_MIN_TABLE_SCORE = 0.30
@@ -71,6 +73,20 @@ CARPET_PARAM_KEYS = (
     "contour_solidity_min",
     "contour_center_margin_pct",
     "contour_poly_epsilon_pct",
+)
+FRONT_TUNABLE_PARAM_KEYS = (
+    "front_bottom_end",
+    "front_bottom_start",
+    "front_depth_gain",
+    "front_lateral_gain",
+    "front_left_end",
+    "front_left_start",
+    "front_right_end",
+    "front_right_start",
+    "front_skew_gain",
+    "front_top_end",
+    "front_top_start",
+    "front_vertical_gain",
 )
 
 
@@ -149,11 +165,17 @@ def parse_args():
     )
     parser.add_argument(
         "--freeze-carpet-params",
-        default=default_frozen_carpet_params_path(),
+        default=None,
         help=(
-            "JSON file with already-found carpet params. If provided, carpet-related params "
-            "are frozen and only table-related params are optimized."
+            "Optional JSON file with already-found carpet params. If omitted, non-tuned params "
+            "stay exactly as table_detect.DEFAULTS."
         ),
+    )
+    parser.add_argument(
+        "--view-filter",
+        choices=("front", "side", "top_down", "unknown"),
+        default=DEFAULT_VIEW_FILTER,
+        help="Only optimize on images classified as this view.",
     )
     return parser.parse_args()
 
@@ -170,11 +192,24 @@ def collect_image_paths(images_dir):
     )
 
 
-def load_dataset(images_dir, images_by_key, annotations_by_image, limit=None, cache_images=False):
+def load_dataset(images_dir, images_by_key, annotations_by_image, limit=None, cache_images=False, view_filter=None):
     records = []
     skipped = []
 
     for image_path in collect_image_paths(images_dir):
+        try:
+            image_view = classify_image_path(str(image_path))
+        except Exception:
+            image_view = "unknown"
+        if view_filter is not None and image_view != view_filter:
+            skipped.append(
+                {
+                    "image": image_path.name,
+                    "reason": f"view_mismatch:{image_view}",
+                }
+            )
+            continue
+
         _, dot_centers = get_dot_centers_for_image(str(image_path), images_by_key, annotations_by_image)
         if dot_centers is None or len(dot_centers) < MIN_DOT_POINTS:
             skipped.append(
@@ -196,6 +231,7 @@ def load_dataset(images_dir, images_by_key, annotations_by_image, limit=None, ca
             {
                 "path": str(image_path),
                 "name": image_path.name,
+                "view": image_view,
                 "image": image,
             }
         )
@@ -240,12 +276,13 @@ def load_frozen_carpet_params(json_path):
     return frozen
 
 
-def suggest_params(trial, frozen_carpet_params=None):
+def suggest_params(trial, frozen_carpet_params=None, tunable_param_keys=FRONT_TUNABLE_PARAM_KEYS):
     params = DEFAULTS.copy()
     if frozen_carpet_params:
         params.update(frozen_carpet_params)
+    tuned_keys = set(tunable_param_keys)
 
-    if not frozen_carpet_params:
+    if not frozen_carpet_params and any(key in tuned_keys for key in CARPET_PARAM_KEYS):
         params["felt_lower_h"] = trial.suggest_int(
             "felt_lower_h",
             max(0, DEFAULTS["felt_lower_h"] - CARPET_INT_PAD["felt_lower_h"]),
@@ -339,24 +376,28 @@ def suggest_params(trial, frozen_carpet_params=None):
             step=FLOAT_STEP,
         )
 
-    params["border_expand"] = trial.suggest_int("border_expand", 5, 150)
-    params["max_scan_scale"] = trial.suggest_float(
-        "max_scan_scale",
-        MAX_SCAN_SCALE_BOUNDS[0] / 100.0,
-        MAX_SCAN_SCALE_BOUNDS[1] / 100.0,
-        step=FLOAT_STEP,
-    ) * 100.0
-    params["min_scan_scale"] = trial.suggest_float(
-        "min_scan_scale",
-        MIN_SCAN_SCALE_BOUNDS[0] / 100.0,
-        MIN_SCAN_SCALE_BOUNDS[1] / 100.0,
-        step=FLOAT_STEP,
-    ) * 100.0
-    params["n_samples"] = 20
-    params["inlier_thresh"] = trial.suggest_float("inlier_thresh", 1.0, 12.0, step=FLOAT_STEP)
+    if "border_expand" in tuned_keys:
+        params["border_expand"] = trial.suggest_int("border_expand", 5, 150)
+    if "max_scan_scale" in tuned_keys:
+        params["max_scan_scale"] = trial.suggest_float(
+            "max_scan_scale",
+            MAX_SCAN_SCALE_BOUNDS[0] / 100.0,
+            MAX_SCAN_SCALE_BOUNDS[1] / 100.0,
+            step=FLOAT_STEP,
+        ) * 100.0
+    if "min_scan_scale" in tuned_keys:
+        params["min_scan_scale"] = trial.suggest_float(
+            "min_scan_scale",
+            MIN_SCAN_SCALE_BOUNDS[0] / 100.0,
+            MIN_SCAN_SCALE_BOUNDS[1] / 100.0,
+            step=FLOAT_STEP,
+        ) * 100.0
+    params["n_samples"] = DEFAULTS["n_samples"]
+    if "inlier_thresh" in tuned_keys:
+        params["inlier_thresh"] = trial.suggest_float("inlier_thresh", 1.0, 12.0, step=FLOAT_STEP)
 
     for key in sorted(DEFAULTS):
-        if not key.startswith(("front_", "side_")):
+        if key not in tuned_keys:
             continue
         default_value = DEFAULTS[key]
         if key.endswith("_gain"):
@@ -391,30 +432,17 @@ def trial_seed(base_seed, trial_number, image_index):
     return int(base_seed + trial_number * 100003 + image_index)
 
 
-def default_trial_params():
-    params = {
-        "felt_lower_h": DEFAULTS["felt_lower_h"],
-        "felt_lower_s": DEFAULTS["felt_lower_s"],
-        "felt_lower_v": DEFAULTS["felt_lower_v"],
-        "felt_upper_h": DEFAULTS["felt_upper_h"],
-        "felt_upper_s": DEFAULTS["felt_upper_s"],
-        "felt_upper_v": DEFAULTS["felt_upper_v"],
-        "felt_close_kernel": DEFAULTS["felt_close_kernel"],
-        "felt_open_kernel": DEFAULTS["felt_open_kernel"],
-        "contour_area_min_pct": DEFAULTS["contour_area_min_pct"],
-        "contour_area_max_pct": DEFAULTS["contour_area_max_pct"],
-        "contour_solidity_min": DEFAULTS["contour_solidity_min"],
-        "contour_center_margin_pct": DEFAULTS["contour_center_margin_pct"],
-        "contour_poly_epsilon_pct": DEFAULTS["contour_poly_epsilon_pct"],
-        "border_expand": DEFAULTS["border_expand"],
-        "max_scan_scale": DEFAULTS["max_scan_scale"] / 100.0,
-        "min_scan_scale": DEFAULTS["min_scan_scale"] / 100.0,
-        "inlier_thresh": DEFAULTS["inlier_thresh"],
-    }
+def default_trial_params(tunable_param_keys=FRONT_TUNABLE_PARAM_KEYS):
+    params = {}
 
-    for key in sorted(DEFAULTS):
-        if key.startswith(("front_", "side_")):
-            params[key] = DEFAULTS[key] / RATIO_TRACKBAR_SCALE
+    for key in tunable_param_keys:
+        value = DEFAULTS[key]
+        if key in ("min_scan_scale", "max_scan_scale"):
+            params[key] = value / 100.0
+        elif key.startswith(("front_", "side_")):
+            params[key] = value / RATIO_TRACKBAR_SCALE
+        else:
+            params[key] = value
 
     return params
 
@@ -578,6 +606,22 @@ def humanize_params(params):
     return human
 
 
+def resolve_runtime_params(trial_params, frozen_carpet_params=None):
+    params = DEFAULTS.copy()
+    if frozen_carpet_params:
+        params.update(frozen_carpet_params)
+
+    for key, value in trial_params.items():
+        if key in ("min_scan_scale", "max_scan_scale"):
+            params[key] = float(value) * 100.0
+        elif key.startswith(("front_", "side_")):
+            params[key] = float(value) * RATIO_TRACKBAR_SCALE
+        else:
+            params[key] = value
+
+    return params
+
+
 def print_params(params):
     human = humanize_params(params)
     for key in sorted(params):
@@ -595,6 +639,8 @@ def save_best_summary(output_path, args, dataset, skipped, best_params, best_tri
         "storage": args.storage,
         "images_dir": args.images_dir,
         "coco_json": args.coco_json,
+        "view_filter": args.view_filter,
+        "tunable_param_keys": list(FRONT_TUNABLE_PARAM_KEYS),
         "target_score": args.target_score,
         "score_cap": args.score_cap,
         "low_score_gamma": args.low_score_gamma,
@@ -602,6 +648,7 @@ def save_best_summary(output_path, args, dataset, skipped, best_params, best_tri
         "eligible_images": len(dataset),
         "skipped_images": skipped,
         "best_value": best_trial.value,
+        "best_trial_params_optuna": best_trial.params,
         "best_params_raw": best_params,
         "best_params_human": humanize_params(best_params),
         "best_trial_user_attrs": best_trial.user_attrs,
@@ -673,7 +720,7 @@ def main():
     if frozen_carpet_params:
         print(f"Freezing carpet params from {args.freeze_carpet_params}")
     else:
-        print("No frozen carpet params provided; optimizing carpet and table params together.")
+        print("No frozen carpet params provided; non-tuned params stay at table_detect.DEFAULTS.")
 
     images_by_key, annotations_by_image, _ = load_coco_annotations(args.coco_json)
     dataset, skipped = load_dataset(
@@ -682,13 +729,15 @@ def main():
         annotations_by_image=annotations_by_image,
         limit=args.limit,
         cache_images=args.cache_images,
+        view_filter=args.view_filter,
     )
 
     if not dataset:
         raise SystemExit("No eligible images found for optimization.")
 
-    print(f"Loaded {len(dataset)} eligible images from {args.images_dir}")
+    print(f"Loaded {len(dataset)} eligible {args.view_filter} images from {args.images_dir}")
     print(f"Optimizing target score: {args.target_score}")
+    print(f"Tunable params: {', '.join(FRONT_TUNABLE_PARAM_KEYS)}")
     print(
         f"Objective shaping: cap={args.score_cap:.3f}  "
         f"gamma={args.low_score_gamma:.2f}  "
@@ -714,20 +763,24 @@ def main():
         sampler=sampler,
         pruner=pruner,
     )
-    baseline_trial_params = default_trial_params()
-    baseline_trial_params.update(frozen_carpet_params)
+    baseline_trial_params = default_trial_params(FRONT_TUNABLE_PARAM_KEYS)
     study.enqueue_trial(
         baseline_trial_params,
         user_attrs={
             "seeded_from": "table_detect.DEFAULTS",
             "frozen_carpet_params": bool(frozen_carpet_params),
+            "view_filter": args.view_filter,
         },
         skip_if_exists=True,
     )
     print("Enqueued baseline trial from table_detect.DEFAULTS (skip_if_exists=True)")
 
     def objective(trial):
-        params = suggest_params(trial, frozen_carpet_params=frozen_carpet_params)
+        params = suggest_params(
+            trial,
+            frozen_carpet_params=frozen_carpet_params,
+            tunable_param_keys=FRONT_TUNABLE_PARAM_KEYS,
+        )
         metrics = evaluate_params(
             params=params,
             dataset=dataset,
@@ -760,8 +813,10 @@ def main():
     )
 
     best_trial = study.best_trial
-    best_params = DEFAULTS.copy()
-    best_params.update(best_trial.params)
+    best_params = resolve_runtime_params(
+        best_trial.params,
+        frozen_carpet_params=frozen_carpet_params,
+    )
 
     print("\nBest trial")
     print(f"  optimized_{args.target_score}: {best_trial.value:.4f}")

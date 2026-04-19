@@ -46,6 +46,45 @@ TABLE_INSIDE_DISTANCE_WEIGHT = 1.0
 _MANUAL_TABLE_CACHE = {}
 
 
+def make_view_bucket():
+    return {
+        "annotated_images": 0,
+        "eligible_images": 0,
+        "evaluated_images": 0,
+        "skipped_missing_in_coco": 0,
+        "skipped_insufficient_dots": 0,
+        "failed_to_load": 0,
+        "detection_failures": 0,
+        "total_carpet_score": 0.0,
+        "total_table_score": 0.0,
+        "total_overall_score": 0.0,
+    }
+
+
+def get_view_bucket(summary, view_name):
+    view_key = view_name if view_name else "unknown"
+    buckets = summary.setdefault("by_view", {})
+    bucket = buckets.get(view_key)
+    if bucket is None:
+        bucket = make_view_bucket()
+        buckets[view_key] = bucket
+    return bucket
+
+
+def finalize_view_bucket(bucket):
+    eligible_denom = float(bucket["eligible_images"]) if bucket["eligible_images"] else 1.0
+    success_denom = float(bucket["evaluated_images"]) if bucket["evaluated_images"] else 1.0
+    bucket["success_rate"] = (
+        bucket["evaluated_images"] / eligible_denom if bucket["eligible_images"] else 0.0
+    )
+    bucket["mean_carpet_all_eligible"] = bucket["total_carpet_score"] / eligible_denom
+    bucket["mean_table_all_eligible"] = bucket["total_table_score"] / eligible_denom
+    bucket["mean_overall_all_eligible"] = bucket["total_overall_score"] / eligible_denom
+    bucket["mean_carpet_success_only"] = bucket["total_carpet_score"] / success_denom
+    bucket["mean_table_success_only"] = bucket["total_table_score"] / success_denom
+    bucket["mean_overall_success_only"] = bucket["total_overall_score"] / success_denom
+
+
 def image_lookup_keys(image_name):
     basename = os.path.basename(image_name).lower()
     stem = os.path.splitext(basename)[0]
@@ -1206,14 +1245,21 @@ def evaluate_dataset(image_paths, images_by_key, annotations_by_image, detect_ta
         "skipped": [],
         "failures": [],
         "results": [],
+        "by_view": {},
     }
 
     for index, image_path in enumerate(image_paths, start=1):
         image_name = os.path.basename(image_path)
         info, dot_centers = get_dot_centers_for_image(image_path, images_by_key, annotations_by_image)
+        try:
+            image_view = classify_image_path(image_path)
+        except Exception:
+            image_view = "unknown"
+        view_bucket = get_view_bucket(summary, image_view)
 
         if info is None:
             summary["skipped_missing_in_coco"] += 1
+            view_bucket["skipped_missing_in_coco"] += 1
             reason = "image not found in COCO annotations"
             summary["skipped"].append({"image": image_name, "reason": reason})
             if not summary_only:
@@ -1221,46 +1267,51 @@ def evaluate_dataset(image_paths, images_by_key, annotations_by_image, detect_ta
             continue
 
         summary["annotated_images"] += 1
+        view_bucket["annotated_images"] += 1
 
         dot_count = 0 if dot_centers is None else len(dot_centers)
         if dot_centers is None or dot_count < MIN_DOT_POINTS:
             reason = f"only {dot_count} dots (need >= {MIN_DOT_POINTS})"
             summary["skipped_insufficient_dots"] += 1
+            view_bucket["skipped_insufficient_dots"] += 1
             summary["skipped"].append({"image": image_name, "reason": reason})
             if not summary_only:
                 print(format_eval_status("SKIP", index, total_images, image_name, reason))
             continue
 
         summary["eligible_images"] += 1
+        view_bucket["eligible_images"] += 1
 
         image = cv2.imread(image_path)
         if image is None:
             reason = "failed to load image"
             summary["failed_to_load"] += 1
             summary["detection_failures"] += 1
+            view_bucket["failed_to_load"] += 1
+            view_bucket["detection_failures"] += 1
             summary["failures"].append({"image": image_name, "reason": reason})
             if not summary_only:
                 print(format_eval_status("FAIL", index, total_images, image_name, reason))
             continue
 
         try:
-            pred_table, pred_carpet, _, _, scan_quad = detect_table_fn(image, params)
-            pred_table_for_eval = scan_quad if scan_quad is not None else pred_table
+            pred_table, pred_carpet, *_ = detect_table_fn(image, params)
             if pred_carpet is None:
                 raise ValueError("carpet detection returned no quad")
-            if pred_table_for_eval is None:
+            if pred_table is None:
                 raise ValueError("table detection returned no quad")
 
             score_info = score_detected_quads(
                 image_path=image_path,
                 pred_carpet=pred_carpet,
-                pred_table=pred_table_for_eval,
+                pred_table=pred_table,
                 images_by_key=images_by_key,
                 annotations_by_image=annotations_by_image,
             )
         except Exception as exc:
             reason = str(exc)
             summary["detection_failures"] += 1
+            view_bucket["detection_failures"] += 1
             summary["failures"].append({"image": image_name, "reason": reason})
             if not summary_only:
                 print(format_eval_status("FAIL", index, total_images, image_name, reason))
@@ -1269,12 +1320,19 @@ def evaluate_dataset(image_paths, images_by_key, annotations_by_image, detect_ta
         carpet_score = float(score_info["carpet_score"])
         table_score = float(score_info["table_score"])
         overall_score = float(score_info["overall_score"])
+        result_view = score_info.get("dot_view", image_view)
+        result_bucket = get_view_bucket(summary, result_view)
         summary["evaluated_images"] += 1
         summary["total_carpet_score"] += carpet_score
         summary["total_table_score"] += table_score
         summary["total_overall_score"] += overall_score
+        result_bucket["evaluated_images"] += 1
+        result_bucket["total_carpet_score"] += carpet_score
+        result_bucket["total_table_score"] += table_score
+        result_bucket["total_overall_score"] += overall_score
         summary["results"].append({
             "image": image_name,
+            "view": result_view,
             "dot_count": int(score_info["dot_count"]),
             "carpet_score": carpet_score,
             "table_score": table_score,
@@ -1309,6 +1367,8 @@ def evaluate_dataset(image_paths, images_by_key, annotations_by_image, detect_ta
     summary["mean_carpet_success_only"] = summary["total_carpet_score"] / success_denom
     summary["mean_table_success_only"] = summary["total_table_score"] / success_denom
     summary["mean_overall_success_only"] = summary["total_overall_score"] / success_denom
+    for bucket in summary["by_view"].values():
+        finalize_view_bucket(bucket)
     return summary
 
 
@@ -1335,6 +1395,22 @@ def print_eval_summary(summary):
         print(f"  carpet:  {summary['mean_carpet_success_only']:.4f}")
         print(f"  table:   {summary['mean_table_success_only']:.4f}")
         print(f"  overall: {summary['mean_overall_success_only']:.4f}")
+
+    if summary["by_view"]:
+        print("\nPer-view summary")
+        for view_name in sorted(summary["by_view"]):
+            bucket = summary["by_view"][view_name]
+            print(f"  {view_name}")
+            print(f"    eligible:   {bucket['eligible_images']}")
+            print(f"    evaluated:  {bucket['evaluated_images']}")
+            print(f"    success:    {bucket['success_rate']:.3f}")
+            print(f"    carpet/all: {bucket['mean_carpet_all_eligible']:.4f}")
+            print(f"    table/all:  {bucket['mean_table_all_eligible']:.4f}")
+            print(f"    overall/all:{bucket['mean_overall_all_eligible']:.4f}")
+            if bucket["evaluated_images"]:
+                print(f"    carpet/ok:  {bucket['mean_carpet_success_only']:.4f}")
+                print(f"    table/ok:   {bucket['mean_table_success_only']:.4f}")
+                print(f"    overall/ok: {bucket['mean_overall_success_only']:.4f}")
 
     if summary["failures"]:
         print("\nFirst failures")

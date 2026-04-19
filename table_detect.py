@@ -147,17 +147,17 @@ DEFAULTS.update({
     "min_scan_scale": 20,
     "inlier_thresh": 10.37,
 
-    "front_bottom_end": 109,
-    "front_bottom_start": 106,
+    "front_bottom_end": 121,#109
+    "front_bottom_start": 100,#106
     "front_depth_gain": 53,
     "front_lateral_gain": 59,
-    "front_left_end": 156,
+    "front_left_end": 121,#156
     "front_left_start": 157,
-    "front_right_end": 99,
-    "front_right_start": 99,
+    "front_right_end": 148,#99
+    "front_right_start": 123,#99
     "front_skew_gain": 3,
-    "front_top_end": 15,
-    "front_top_start": 12,
+    "front_top_end": 19,#15
+    "front_top_start": 20,#12
     "front_vertical_gain": -15,
 
     "side_bottom_end": 261,
@@ -174,6 +174,22 @@ DEFAULTS.update({
     "side_vertical_gain": 107,
 })
 
+DEFAULTS.update({
+    "front_bottom_end": 201,
+    "front_bottom_start": 91,
+    "front_depth_gain": -110.99999999999999,
+    "front_lateral_gain": 40.000000000000013,
+    "front_left_end": 162,
+    "front_left_start": 204,
+    "front_right_end": 149,
+    "front_right_start": 101,
+    "front_skew_gain": -14.99999999999999,
+    "front_top_end": 50,
+    "front_top_start": 35,
+    "front_vertical_gain": -71
+})
+
+# 0.9316 front params Params = [front_bottom_end: 2.01, front_bottom_start: 0.91, front_depth_gain: -1.1099999999999999, front_lateral_gain: 0.40000000000000013, front_left_end: 1.62, front_left_start: 2.04, front_right_end: 1.49, front_right_start: 1.01, front_skew_gain: -0.1499999999999999, front_top_end: 0.5, front_top_start: 0.35, front_vertical_gain: -0.71]
 
 def format_param_for_display(key, value):
     if key in ("min_scan_scale", "max_scan_scale"):
@@ -316,11 +332,29 @@ def required_line_support(total_hits):
     )
 
 
-def should_prefer_ray_candidate(ray_support, parallel_support):
+def should_prefer_ray_candidate(ray_support, parallel_support, edge_name=None):
+
+    total = max(ray_support["total"], parallel_support["total"], 1)
+    count_delta = ray_support["count"] - parallel_support["count"]
+    ratio_delta = ray_support["ratio"] - parallel_support["ratio"]
+    mean_dist_delta = parallel_support["mean_dist"] - ray_support["mean_dist"]
+
+    # If the ray-aligned line is clearly cleaner and has at least comparable
+    # support, prefer it over the artificial carpet-parallel fallback.
+    if (
+        count_delta >= 0
+        and ratio_delta >= 0.03
+        and mean_dist_delta >= 1.0
+    ):
+        return True
+
     if ray_support["count"] > parallel_support["count"]:
         extra_needed = max(
-            RAY_OVERRIDE_MIN_EXTRA_COUNT,
-            int(np.ceil(ray_support["total"] * RAY_OVERRIDE_MIN_EXTRA_RATIO)),
+            1,
+            min(
+                RAY_OVERRIDE_MIN_EXTRA_COUNT,
+                int(np.ceil(total * RAY_OVERRIDE_MIN_EXTRA_RATIO)),
+            ),
         )
         if ray_support["count"] >= parallel_support["count"] + extra_needed:
             return True
@@ -328,6 +362,10 @@ def should_prefer_ray_candidate(ray_support, parallel_support):
     if ray_support["count"] == parallel_support["count"]:
         if ray_support["mean_dist"] + RAY_OVERRIDE_MEAN_DIST_MARGIN < parallel_support["mean_dist"]:
             return True
+
+    # Even without a large inlier-count gap, a much tighter ray fit should win.
+    if count_delta >= 0 and mean_dist_delta >= 2.0:
+        return True
 
     return False
 
@@ -340,6 +378,7 @@ def fit_line_with_fallback(
     scan_range,
     scan_limit,
     inlier_thresh=8.0,
+    edge_name=None,
 ):
     total_hits = len(transition_pts)
     needed_support = required_line_support(total_hits)
@@ -388,7 +427,7 @@ def fit_line_with_fallback(
     }
 
     if parallel_ok and ray_ok:
-        if should_prefer_ray_candidate(ray_support, parallel_support):
+        if should_prefer_ray_candidate(ray_support, parallel_support, edge_name=edge_name):
             debug["chosen"] = ray_support
             return constrained_line, "rays", constrained_offsets, debug
         debug["chosen"] = parallel_support
@@ -880,6 +919,7 @@ def detect_table_edges(image, approx_carpet,
             scan_range=scan_range,
             scan_limit=scan_limit,
             inlier_thresh=inlier_thresh_px,
+            edge_name=EDGE_NAMES[i] if i < len(EDGE_NAMES) else str(i),
         )
         debug_edges[-1]["fit_mode"] = fit_mode
         debug_edges[-1]["fitted_offsets"] = fitted_offsets
@@ -1145,6 +1185,9 @@ def detect_table(image, params):
     # muitas bordas, mas a parte preta da mesa confunde-se com fundo/sombras.
     # O modelo geometrico usa o pano como ancora e expande de forma diferente
     # para top_down, front e side.
+    if scan_quad is not None and view == "front":
+        return scan_quad, quad_ordered, mask, debug_rays
+    
     model_quad = estimate_table_quad_by_view(
         image,
         quad_ordered,
@@ -1170,7 +1213,7 @@ def detect_table(image, params):
             if not weak_scan_edge:
                 final_quad = scan_quad
 
-    return final_quad, quad_ordered, mask, debug_rays, scan_quad
+    return final_quad, quad_ordered, mask, debug_rays
 
 
 
@@ -1214,7 +1257,7 @@ def print_table_eval_score(image_path, score_info):
 
 
 def build_views(image, params, image_path=None, eval_context=None):
-    table_quad, carpet_quad, mask, debug_data, scan_quad = detect_table(image, params)
+    table_quad, carpet_quad, mask, debug_data = detect_table(image, params)
     view = resolve_view(image, params)
     display_table_quad = table_quad
     warped_table, warp_src = warp_table_view_consistent(image, display_table_quad, view)
@@ -1371,17 +1414,27 @@ def print_active_params(params):
 # ══════════════════════════════════════════════════════════════════════════════
 
 CONTROL_SPECS = [
-    {"name": "border_expand", "default": int(round(DEFAULTS["border_expand"])), "max": 200, "offset": 0},
-    {"name": "min_scan_scale", "default": int(round(DEFAULTS["min_scan_scale"])), "max": 300, "offset": 0},
-    {"name": "max_scan_scale", "default": int(round(DEFAULTS["max_scan_scale"])), "max": 300, "offset": 0},
-    {"name": "inlier_thresh", "default": int(round(float(DEFAULTS["inlier_thresh"]) * 100.0)), "max": 2000, "offset": 0},
+    {"param": "border_expand", "label": "border", "default": int(round(DEFAULTS["border_expand"])), "max": 200, "offset": 0},
+    {"param": "min_scan_scale", "label": "minScan", "default": int(round(DEFAULTS["min_scan_scale"])), "max": 300, "offset": 0},
+    {"param": "max_scan_scale", "label": "maxScan", "default": int(round(DEFAULTS["max_scan_scale"])), "max": 300, "offset": 0},
+    {"param": "inlier_thresh", "label": "inlier", "default": int(round(float(DEFAULTS["inlier_thresh"]) * 100.0)), "max": 2000, "offset": 0},
 ]
 
+edge_label_prefix = {"top": "Top", "right": "Rgt", "bottom": "Bot", "left": "Lft"}
+gain_label_prefix = {
+    "depth_gain": "DepG",
+    "lateral_gain": "LatG",
+    "vertical_gain": "VerG",
+    "skew_gain": "SkwG",
+}
+
 for view in EDITABLE_RATIO_VIEWS:
+    view_prefix = "f" if view == "front" else "s"
     for edge_name in EDGE_NAMES:
         CONTROL_SPECS.append(
             {
-                "name": ratio_param_key(view, edge_name, "start"),
+                "param": ratio_param_key(view, edge_name, "start"),
+                "label": f"{view_prefix}{edge_label_prefix[edge_name]}S",
                 "default": int(round(DEFAULTS[ratio_param_key(view, edge_name, "start")])),
                 "max": RATIO_TRACKBAR_MAX,
                 "offset": 0,
@@ -1389,7 +1442,8 @@ for view in EDITABLE_RATIO_VIEWS:
         )
         CONTROL_SPECS.append(
             {
-                "name": ratio_param_key(view, edge_name, "end"),
+                "param": ratio_param_key(view, edge_name, "end"),
+                "label": f"{view_prefix}{edge_label_prefix[edge_name]}E",
                 "default": int(round(DEFAULTS[ratio_param_key(view, edge_name, "end")])),
                 "max": RATIO_TRACKBAR_MAX,
                 "offset": 0,
@@ -1399,12 +1453,19 @@ for view in EDITABLE_RATIO_VIEWS:
         gain_name = f"{view}_{suffix}"
         CONTROL_SPECS.append(
             {
-                "name": gain_name,
+                "param": gain_name,
+                "label": f"{view_prefix}{gain_label_prefix[suffix]}",
                 "default": int(round(DEFAULTS[gain_name] + 200)),
                 "max": 400,
                 "offset": 200,
             }
         )
+
+
+def print_control_legend():
+    print("Controls legend:")
+    for spec in CONTROL_SPECS:
+        print(f"  {spec['label']:<8} -> {spec['param']}")
 
 
 def create_controls():
@@ -1413,7 +1474,7 @@ def create_controls():
 
     for spec in CONTROL_SPECS:
         cv2.createTrackbar(
-            spec["name"],
+            spec["label"],
             CTRL_WINDOW,
             spec["default"],
             spec["max"],
@@ -1425,11 +1486,11 @@ def read_params():
     p = DEFAULTS.copy()
 
     for spec in CONTROL_SPECS:
-        raw_value = cv2.getTrackbarPos(spec["name"], CTRL_WINDOW)
-        if spec["name"] == "inlier_thresh":
-            p[spec["name"]] = raw_value / 100.0
+        raw_value = cv2.getTrackbarPos(spec["label"], CTRL_WINDOW)
+        if spec["param"] == "inlier_thresh":
+            p[spec["param"]] = raw_value / 100.0
         else:
-            p[spec["name"]] = raw_value - spec["offset"]
+            p[spec["param"]] = raw_value - spec["offset"]
 
     p["n_samples"] = DEFAULTS["n_samples"]
     return p
@@ -1469,6 +1530,7 @@ def main():
     print("Using the main viewer window plus a controls window for table params.")
     print("Keys: V=cycle view  N/P=next/prev  S=save  Q=quit")
     print_active_params(params)
+    print_control_legend()
 
     eval_context = None
     if os.path.isfile(TABLE_EVAL_COCO_PATH):

@@ -117,7 +117,7 @@ def process_image(image_path, debug_dir,
         table_view = params.get("view", "custom")
 
 
-    table_quad, carpet_quad, mask, _ = detect_table(image.copy(), params)
+    table_quad, carpet_quad, mask, _, _, _ = detect_table(image.copy(), params)
     if table_quad is None or len(table_quad) != 4:
         fallback_table_quad, fallback_carpet_quad, fallback_mask = detect_table_org(image.copy())
         if fallback_table_quad is not None and len(fallback_table_quad) == 4:

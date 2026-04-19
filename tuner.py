@@ -217,7 +217,7 @@ def load_image(path):
         print(f"[WARN] Could not load: {path}")
         return
     state["image"]      = image
-    table_quad, carpet_quad, _, _ = detect_table(image.copy(), params=table_params)
+    table_quad, carpet_quad, _, _, _, _ = detect_table(image.copy(), params=table_params)
     state["table_quad"] = table_quad
     state['carpet_quad'] = carpet_quad
     status = "Table ✅" if table_quad is not None else "Table ❌ NOT FOUND"
