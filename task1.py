@@ -41,7 +41,8 @@ RAY_OVERRIDE_MEAN_DIST_MARGIN = 0.35
 BAND_GUARD_PX = 1.0
 CONTOUR_QUAD_FILL_RATIO_MIN = 0.95
 CONTOUR_REFINED_TO_GUIDE_AREA_RATIO_MAX = 1.12
-
+STRIPED_EDGE_THRESHOLD = 0.32999944453299823
+SOLID_EDGE_THRESHOLD = 0.022851233514670236
 
 def build_felt_mask(image):
     # A mesa do dataset tem felt azul. Isolamos primeiro esses tons para
@@ -390,30 +391,30 @@ DEFAULTS = {
 
     # Table quad border-ratio parameters.
     **ratio_defaults_from_presets(),
-    "front_top_start": 49,
-    "front_top_end": 54,
-    "front_right_start": 90,
-    "front_right_end": 134,
-    "front_bottom_start": 167,
-    "front_bottom_end": 84,
-    "front_left_start": 203,
-    "front_left_end": 167,
-    "side_top_start": 64,
-    "side_top_end": 22,
-    "side_right_start": 110,
-    "side_right_end": 222,
-    "side_bottom_start": 206,
-    "side_bottom_end": 275,
-    "side_left_start": 237,
-    "side_left_end": 9,
-    "front_depth_gain": -115,
-    "front_lateral_gain": 30,
-    "front_vertical_gain": -22,
-    "front_skew_gain": 81,
-    "side_depth_gain": -29,
-    "side_lateral_gain": -120,
-    "side_vertical_gain": 93,
-    "side_skew_gain": 2,
+    "front_top_start": 35,
+    "front_top_end": 50,
+    "front_right_start": 101,
+    "front_right_end": 149,
+    "front_bottom_start": 91,
+    "front_bottom_end": 201,
+    "front_left_start": 204,
+    "front_left_end": 162,
+    "side_top_start": 43,
+    "side_top_end": 52,
+    "side_right_start": 92,
+    "side_right_end": 175,
+    "side_bottom_start": 179,
+    "side_bottom_end": 261,
+    "side_left_start": 182,
+    "side_left_end": 18,
+    "front_depth_gain": -111,
+    "front_lateral_gain": 40,
+    "front_vertical_gain": -71,
+    "front_skew_gain": -15,
+    "side_depth_gain": -112,
+    "side_lateral_gain": -73,
+    "side_vertical_gain": 107,
+    "side_skew_gain": -2,
 }
 
 def normalize_detect_table_params(params=None):
@@ -3051,8 +3052,8 @@ FAMILY_LDA_WEIGHTS = {
 FAMILY_LDA_BIASES = {
     "Cue": -82.0470848964,
     "Black": -44.2729515889,
-    "Solid": -56.4123450554,
-    "Striped": -61.1961761433,
+    "Solid": -56.88313814336631,
+    "Striped": -61.31904448203599,
 }
 SOLID_STRIPED_MEAN = np.array(
     [
@@ -3114,21 +3115,22 @@ SOLID_STRIPED_WEIGHTS = np.array(
     ],
     dtype=np.float32,
 )
-BLACK_GUARD_DARK_RATIO = 0.35
-BLACK_GUARD_MEDIAN_V = 75.0
+BLACK_GUARD_DARK_RATIO = 0.5066903037626505
+BLACK_GUARD_MEDIAN_V = 92.82339536027884
 BLACK_GUARD_CHANNEL_RANGE = 35.0
 BLACK_GUARD_CORE_BRIGHT = 0.05
 BLACK_GUARD_MEDIAN_S = 120.0
-CUE_GUARD_MEDIAN_V = 195.0
+CUE_GUARD_MEDIAN_V = 168.92608957672857
 CUE_GUARD_MEDIAN_S = 95.0
 CUE_GUARD_HIGH_SAT = 0.04
 CUE_GUARD_CHANNEL_RANGE = 60.0
 CUE_GUARD_BRIGHT_RATIO = 0.70
 SOLID_STRIPED_DISAGREE_SCORE = 0.04
 SOLID_STRIPED_OVERRIDE_CONFIDENCE = 0.50
-SOLID_STRIPED_OVERRIDE_SCORE = 0.20
+SOLID_STRIPED_OVERRIDE_SCORE = 0.19415529205790605
+
 IDEAL_HIST_STD_DEV = 27.205580956104885
-RED_MAROON_VALUE_SPLIT = 116.66857930160546
+RED_MAROON_VALUE_SPLIT = 95.34020135058336
 UNIQUE_NUMBER_MIN_SCORE = 0.00
 UNIQUE_NUMBER_ASSIGN_BONUS = 0.02
 GEOMETRY_AREA_LOG_SIGMA = 0.55
@@ -3162,8 +3164,8 @@ CANONICAL_HUES = {
     "purple": 138.0,
 }
 
-HIST_CORREL_WEIGHT = 0.60
-HIST_INTERSECT_WEIGHT = 0.40
+HIST_CORREL_WEIGHT = 0.26202637720123567
+HIST_INTERSECT_WEIGHT = 1.0 - HIST_CORREL_WEIGHT
 PROTOTYPE_CORREL_WEIGHT = 0.55
 PROTOTYPE_INTERSECT_WEIGHT = 0.45
 
@@ -3276,6 +3278,10 @@ def summarize_ball_roi(roi):
         return None
 
     hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+    lab = cv2.cvtColor(roi, cv2.COLOR_BGR2LAB) # NOVO: Espaço LAB
+    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY) # NOVO
+    edges = cv2.Canny(gray, 40, 120) # NOVO: Arestas
+
     region_data = {}
     masks = {
         "c22": extract_circle_mask(roi.shape, 0.22),
@@ -3297,6 +3303,10 @@ def summarize_ball_roi(roi):
     core_pixels_bgr = roi[masks["c30"]].astype(np.float32)
     median_bgr = np.median(core_pixels_bgr, axis=0)
     
+    core_pixels_lab = lab[masks["c30"]].astype(np.float32)
+    median_lab = np.median(core_pixels_lab, axis=0) if len(core_pixels_lab) > 0 else np.array([0, 128, 128])
+    edge_density_r30_48 = float(edges[masks["r30_48"]].mean() / 255.0) if masks["r30_48"].sum() > 0 else 0.0
+
     median_h, hue_hist, hist_v = pick_representative_hue_and_hist(region_data)
 
     summary = {
@@ -3307,10 +3317,13 @@ def summarize_ball_roi(roi):
         "median_s": core_region["meds"],
         "median_v": core_region["medv"],
         "median_h": median_h,
-        "hue_hist": hue_hist, # Passed to the classifier
-        "hist_v": hist_v,     # Passed to the classifier
+        "hue_hist": hue_hist, 
+        "hist_v": hist_v,     
         "channel_range": float(median_bgr.max() - median_bgr.min()),
         "median_bgr": median_bgr,
+        "median_lab_a": float(median_lab[1]),
+        "median_lab_b": float(median_lab[2]),
+        "edge_density": edge_density_r30_48,
     }
 
     for prefix, region in region_data.items():
@@ -3542,6 +3555,19 @@ def classify_solid_striped(features):
     score = float(np.dot(standardized, SOLID_STRIPED_WEIGHTS))
     family = "Striped" if score >= 0.0 else "Solid"
     confidence = float(1.0 / (1.0 + np.exp(-abs(score))))
+    
+    global STRIPED_EDGE_THRESHOLD
+    global SOLID_EDGE_THRESHOLD
+
+    edge_dens = features.get("edge_density", 0.0)
+    
+    # Se tem muitas arestas, forçamos Striped
+    if edge_dens > STRIPED_EDGE_THRESHOLD:
+        return "Striped", min(1.0, confidence + 0.3), score + 2.0
+    # Se for super lisa (quase sem arestas), forçamos Solid
+    elif edge_dens < SOLID_EDGE_THRESHOLD:
+        return "Solid", min(1.0, confidence + 0.3), score - 2.0
+
     return family, confidence, score
 
 def family_and_color_to_number(family, color_name):
