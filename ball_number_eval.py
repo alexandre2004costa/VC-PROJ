@@ -179,12 +179,12 @@ def evaluate_dataset(images_dir, coco_json_path, debug_dir, iou_threshold=0.3):
     all_family_gt = {}
     all_family_matched = {}
 
-    print("\nImage                                                GT  Det  Family%  WrongTy  Extra  Miss")
+    '''print("\nImage                                                GT  Det  Family%  WrongTy  Extra  Miss")
     print("──────────────────────────────────────────────────────────────────────────────────────")
     print("Note: exact 1..15 accuracy cannot be measured from this COCO file because it only")
     print("stores Cue / Black / Solid / Striped labels. This evaluator measures box+family")
     print("correctness derived from the predicted number and also reports number validity stats.")
-    print("──────────────────────────────────────────────────────────────────────────────────────")
+    print("──────────────────────────────────────────────────────────────────────────────────────")'''
 
     for image_path in image_files:
         fname = os.path.basename(image_path)
@@ -208,10 +208,10 @@ def evaluate_dataset(images_dir, coco_json_path, debug_dir, iou_threshold=0.3):
             all_family_matched[family] = all_family_matched.get(family, 0) + stats["per_family_matched"].get(family, 0)
 
         family_pct = 100.0 * stats["family_tp"] / stats["gt_total"] if stats["gt_total"] else 0.0
-        print(
+        '''print(
             f"  {fname:<48} {stats['gt_total']:>4} {stats['pred_total']:>4}"
             f" {family_pct:>7.0f}% {stats['type_mismatch']:>8} {stats['fp']:>6} {stats['fn']:>5}"
-        )
+        )'''
 
     localization_precision = total_loc_tp / total_pred if total_pred else 0.0
     localization_recall = total_loc_tp / total_gt if total_gt else 0.0

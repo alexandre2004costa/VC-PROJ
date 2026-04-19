@@ -25,6 +25,7 @@ from task1 import (
 
 DEFAULT_DEBUG_DIR = "output/ball_number_debug"
 DEFAULT_OUTPUT_JSON = "output/ball_numbers.json"
+DEFAULT_COLOR_PROTOTYPES_JSON = "output/color_hist_prototypes.json"
 FAMILY_FEATURE_NAMES = [
     "c22_low",
     "c22_high",
@@ -203,6 +204,8 @@ CUE_GUARD_BRIGHT_RATIO = 0.70
 SOLID_STRIPED_DISAGREE_SCORE = 0.04
 SOLID_STRIPED_OVERRIDE_CONFIDENCE = 0.50
 SOLID_STRIPED_OVERRIDE_SCORE = 0.20
+IDEAL_HIST_STD_DEV = 27.205580956104885
+RED_MAROON_VALUE_SPLIT = 116.66857930160546
 UNIQUE_NUMBER_MIN_SCORE = 0.00
 UNIQUE_NUMBER_ASSIGN_BONUS = 0.02
 GEOMETRY_AREA_LOG_SIGMA = 0.55
@@ -235,6 +238,11 @@ CANONICAL_HUES = {
     "blue": 104.0,
     "purple": 138.0,
 }
+
+HIST_CORREL_WEIGHT = 0.60
+HIST_INTERSECT_WEIGHT = 0.40
+PROTOTYPE_CORREL_WEIGHT = 0.55
+PROTOTYPE_INTERSECT_WEIGHT = 0.45
 
 
 def ensure_dir(path):
@@ -290,8 +298,17 @@ def summarize_masked_region(hsv, mask):
     hue = pixels_hsv[:, 0]
     sat = pixels_hsv[:, 1]
     val = pixels_hsv[:, 2]
+    
+    # Filtramos para apanhar apenas os píxeis "coloridos" (ignorando reflexos brancos/pretos)
     colored = (sat > 85) & (val > 45)
     colored_hues = hue[colored]
+    
+    # --- NOVO: Extração do Histograma Real da Cor ---
+    hist = None
+    if colored.sum() > 0:
+        hist = np.zeros((180, 1), dtype=np.float32)
+        np.add.at(hist, colored_hues.astype(np.int32), 1)
+        cv2.normalize(hist, hist, alpha=0, beta=1, norm_type=cv2.NORM_MINMAX)
 
     return {
         "low": float(((sat < 80) & (val > 80)).mean()),
@@ -304,20 +321,25 @@ def summarize_masked_region(hsv, mask):
         "stdv": float(np.std(val)),
         "median_h": float(np.median(colored_hues)) if len(colored_hues) else None,
         "colored_count": int(colored.sum()),
+        "hue_hist": hist # Guardamos o histograma para comparar mais tarde!
     }
 
 
-def pick_representative_hue(region_data):
+def pick_representative_hue_and_hist(region_data):
+    # Procura a região (anel ou centro) que tem mais píxeis coloridos com informação válida
     best_fallback = None
     for prefix in ("r30_48", "r22_42", "c42", "c30", "c22"):
         region = region_data.get(prefix)
         if not region or region["median_h"] is None:
             continue
         if region["colored_count"] >= 8:
-            return region["median_h"]
+            return region["median_h"], region["hue_hist"], region["medv"]
         if best_fallback is None or region["colored_count"] > best_fallback[0]:
-            best_fallback = (region["colored_count"], region["median_h"])
-    return None if best_fallback is None else best_fallback[1]
+            best_fallback = (region["colored_count"], region["median_h"], region["hue_hist"], region["medv"])
+            
+    if best_fallback is None:
+        return None, None, None
+    return best_fallback[1], best_fallback[2], best_fallback[3]
 
 
 def summarize_ball_roi(roi):
@@ -345,7 +367,10 @@ def summarize_ball_roi(roi):
 
     core_pixels_bgr = roi[masks["c30"]].astype(np.float32)
     median_bgr = np.median(core_pixels_bgr, axis=0)
-    median_h = pick_representative_hue(region_data)
+    
+    # Extraímos a mediana antiga e o novo Histograma
+    median_h, hue_hist, hist_v = pick_representative_hue_and_hist(region_data)
+
     summary = {
         "low_sat_ratio": core_region["low"],
         "high_sat_ratio": core_region["high"],
@@ -354,6 +379,8 @@ def summarize_ball_roi(roi):
         "median_s": core_region["meds"],
         "median_v": core_region["medv"],
         "median_h": median_h,
+        "hue_hist": hue_hist, # <- Passado para o classificador
+        "hist_v": hist_v,     # <- Passado para o classificador
         "channel_range": float(median_bgr.max() - median_bgr.min()),
         "median_bgr": median_bgr,
     }
@@ -367,11 +394,132 @@ def summarize_ball_roi(roi):
     return summary
 
 
+# --- CLASSIFICADORES BASEADOS EM HISTOGRAMA ---
+
+def create_ideal_hist(target_hue):
+    """Cria uma distribuição Gaussiana ideal para uma dada cor de referência."""
+    ideal = np.zeros((180, 1), dtype=np.float32)
+    for i in range(180):
+        dist = min(abs(i - target_hue), 180 - abs(i - target_hue))
+        ideal[i] = math.exp(- (dist ** 2) / (2 * (IDEAL_HIST_STD_DEV ** 2)))
+    cv2.normalize(ideal, ideal, alpha=0, beta=1, norm_type=cv2.NORM_MINMAX)
+    return ideal
+
+
+def normalize_hist(hist):
+    if hist is None:
+        return None
+    hist = np.asarray(hist, dtype=np.float32).reshape(-1, 1)
+    if hist.shape[0] != 180:
+        return None
+    if float(hist.max()) <= 0.0:
+        return None
+    hist = hist.copy()
+    cv2.normalize(hist, hist, alpha=0, beta=1, norm_type=cv2.NORM_MINMAX)
+    return hist
+
+
+def load_color_prototypes(prototypes_path=DEFAULT_COLOR_PROTOTYPES_JSON):
+    if not prototypes_path or not os.path.isfile(prototypes_path):
+        return {}
+
+    try:
+        with open(prototypes_path, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+    except Exception:
+        return {}
+
+    prototypes = {}
+    for color_name, value in raw.items():
+        if color_name not in SOLID_NUMBER_BY_COLOR:
+            continue
+
+        hist_list = value if isinstance(value, list) else [value]
+        normalized = []
+        for hist in hist_list:
+            normalized_hist = normalize_hist(hist)
+            if normalized_hist is not None:
+                normalized.append(normalized_hist)
+
+        if normalized:
+            prototypes[color_name] = normalized
+
+    return prototypes
+
+
+# Fallbacks gaussianos usados apenas se ainda não existirem protótipos reais no JSON.
+IDEAL_HISTS = {color: create_ideal_hist(hue) for color, hue in CANONICAL_HUES.items()}
+IDEAL_HISTS["red"] = create_ideal_hist(0.0)
+IDEAL_HISTS["maroon"] = create_ideal_hist(170.0)
+COLOR_PROTOTYPES = load_color_prototypes()
+
+
+def score_ball_color_candidates(features):
+    scores = {color: 0.0 for color in SOLID_NUMBER_BY_COLOR}
+    if features is None or features.get("hue_hist") is None:
+        return scores
+
+    hist = normalize_hist(features["hue_hist"])
+    if hist is None:
+        return scores
+
+    value = float(features.get("hist_v", features["median_v"]))
+
+    for color in SOLID_NUMBER_BY_COLOR:
+        prototypes = COLOR_PROTOTYPES.get(color, [])
+
+        if prototypes:
+            prototype_scores = []
+            for prototype_hist in prototypes:
+                corr_score = cv2.compareHist(hist, prototype_hist, cv2.HISTCMP_CORREL)
+                corr_score = max(0.0, float(corr_score))
+
+                inter_score = cv2.compareHist(hist, prototype_hist, cv2.HISTCMP_INTERSECT)
+                inter_score = max(0.0, float(inter_score))
+
+                prototype_scores.append(
+                    PROTOTYPE_CORREL_WEIGHT * corr_score + PROTOTYPE_INTERSECT_WEIGHT * inter_score
+                )
+
+            score = max(prototype_scores) if prototype_scores else 0.0
+        else:
+            ideal_hist = IDEAL_HISTS[color]
+            corr_score = cv2.compareHist(hist, ideal_hist, cv2.HISTCMP_CORREL)
+            corr_score = max(0.0, float(corr_score))
+
+            inter_score = cv2.compareHist(hist, ideal_hist, cv2.HISTCMP_INTERSECT)
+            inter_score = max(0.0, float(inter_score))
+
+            score = HIST_CORREL_WEIGHT * corr_score + HIST_INTERSECT_WEIGHT * inter_score
+
+        # O vermelho e o bordô (maroon) são parecidos no Matiz, diferenciamos pela Luminosidade (Value).
+        # Usamos o split otimizado em vez de limiares fixos.
+        if color == "red":
+            score *= clamp01(0.60 + 0.40 * clamp01((value - RED_MAROON_VALUE_SPLIT) / 60.0))
+        elif color == "maroon":
+            score *= clamp01(0.60 + 0.40 * clamp01((RED_MAROON_VALUE_SPLIT - value) / 60.0))
+
+        scores[color] = float(score)
+
+    return scores
+
+def classify_ball_color(features):
+    scores = score_ball_color_candidates(features)
+    if not scores or max(scores.values()) == 0.0:
+        return None, 0.0
+        
+    best_color = max(scores, key=scores.get)
+    confidence = scores[best_color]
+    
+    return best_color, min(1.0, float(confidence))
+
+# Atenção: Deixa as funções "classify_ball_family" e "classify_solid_striped" exatamente como já as tens no código original!
+
 def classify_ball_family(features):
     if features is None:
         return "Unknown", 0.0
 
-    core_bright = float(features.get("c30_bright", features["bright_ratio"]))
+    core_bright = float(features.get("c30_bright", features.get("bright_ratio", 0.0)))
 
     if (
         features["low_sat_ratio"] >= 0.88
@@ -466,53 +614,6 @@ def classify_solid_striped(features):
     family = "Striped" if score >= 0.0 else "Solid"
     confidence = float(1.0 / (1.0 + np.exp(-abs(score))))
     return family, confidence, score
-
-
-def classify_ball_color(features):
-    if features is None or features["median_h"] is None:
-        return None, 0.0
-
-    hue = features["median_h"]
-    value = features["median_v"]
-
-    red_dist = min(hue_distance(hue, 0.0), hue_distance(hue, 179.0))
-    maroon_dist = hue_distance(hue, 175.0)
-    if min(red_dist, maroon_dist) <= 18.0:
-        color = "maroon" if value < 110 else "red"
-        dist = maroon_dist if color == "maroon" else red_dist
-        return color, float(max(0.0, 1.0 - dist / 18.0))
-
-    best_color = None
-    best_dist = float("inf")
-    for color, canonical_hue in CANONICAL_HUES.items():
-        dist = hue_distance(hue, canonical_hue)
-        if dist < best_dist:
-            best_color = color
-            best_dist = dist
-
-    confidence = max(0.0, 1.0 - best_dist / 45.0)
-    return best_color, float(confidence)
-
-
-def score_ball_color_candidates(features):
-    scores = {color: 0.0 for color in SOLID_NUMBER_BY_COLOR}
-    if features is None or features["median_h"] is None:
-        return scores
-
-    hue = float(features["median_h"])
-    value = float(features["median_v"])
-
-    red_dist = min(hue_distance(hue, 0.0), hue_distance(hue, 179.0))
-    maroon_dist = hue_distance(hue, 175.0)
-    scores["red"] = clamp01(1.0 - red_dist / 18.0) * (0.70 + 0.30 * clamp01((value - 90.0) / 60.0))
-    scores["maroon"] = clamp01(1.0 - maroon_dist / 18.0) * (0.70 + 0.30 * clamp01((120.0 - value) / 60.0))
-
-    for color, canonical_hue in CANONICAL_HUES.items():
-        dist = hue_distance(hue, canonical_hue)
-        scores[color] = max(scores[color], clamp01(1.0 - dist / 45.0))
-
-    return {color: float(score) for color, score in scores.items()}
-
 
 def family_and_color_to_number(family, color_name):
     if family == "Cue":
@@ -848,7 +949,15 @@ def main():
         default=DEFAULT_OUTPUT_JSON,
         help="Where to save the aggregated predictions JSON.",
     )
+    parser.add_argument(
+        "--color-prototypes-json",
+        default=DEFAULT_COLOR_PROTOTYPES_JSON,
+        help="JSON file with real hue-histogram prototypes per color.",
+    )
     args = parser.parse_args()
+
+    global COLOR_PROTOTYPES
+    COLOR_PROTOTYPES = load_color_prototypes(args.color_prototypes_json)
 
     ensure_dir(os.path.dirname(args.output_json) or ".")
     ensure_dir(args.debug_dir)
@@ -859,6 +968,7 @@ def main():
 
     results = []
     for path in image_paths:
+        
         print(f"Processing {path}")
         results.append(detect_ball_numbers(path, args.debug_dir))
 
