@@ -32,18 +32,18 @@ Run exactly in the task/example-JSON style:
 .\venv\Scripts\python.exe -X utf8 task1.py
 ```
 
-By default this reads `example_json/input.json` and writes `output/output.json`.
+By default this reads `input.json` and writes `output.json`.
 
 Run the detailed number/family evaluation:
 
 ```powershell
-.\venv\Scripts\python.exe -X utf8 task1.py eval --images-dir development_set --coco-json new/_annotations.coco.json --debug-dir eval_output/ball_number_eval_development --iou-threshold 0.3
+.\venv\Scripts\python.exe -X utf8 task1.py eval --images-dir development_set --coco-json development_set/_annotations.coco.json --debug-dir eval_output/ball_number_eval_development --iou-threshold 0.3
 ```
 
 Run the professor-style metrics:
 
 ```powershell
-.\venv\Scripts\python.exe -X utf8 task1.py professor-metrics --images-dir development_set --coco-json new/_annotations.coco.json --debug-dir eval_output/professor_metrics_development --iou-threshold 0.3 --compare-baseline
+.\venv\Scripts\python.exe -X utf8 task1.py professor-metrics --images-dir development_set --coco-json development_set/_annotations.coco.json --debug-dir eval_output/professor_metrics_development --iou-threshold 0.3 --compare-baseline
 ```
 
 ## Main Outputs
@@ -56,7 +56,7 @@ Run the professor-style metrics:
 
 ## Current Development-Set Results
 
-Evaluation was run with `--iou-threshold 0.3` on `development_set` using `new/_annotations.coco.json`.
+Evaluation was run with `--iou-threshold 0.3` on `development_set` using `development_set/_annotations.coco.json`.
 
 Metrics
 
@@ -78,7 +78,7 @@ Metrics
 | Invalid numbers | 11 |
 | Duplicate numbers | 0 |
 
-Professor metrics
+N metrics
 
 | Metric | Value |
 | --- | ---: |
@@ -97,7 +97,7 @@ Professor metrics
 
 ### Built-In Modes
 
-- `python task1.py`: default submission run; reads `example_json/input.json` and writes `output/output.json`.
+- `python task1.py`: default submission run; reads `input.json` and writes `output.json`.
 - `python task1.py run ...`: explicit submission mode with optional image/folder inputs.
 - `python task1.py eval ...`: detailed localization and number-derived family evaluation.
 - `python task1.py professor-metrics ...`: professor-style metric report.
@@ -105,7 +105,6 @@ Professor metrics
 ## Data Folders
 
 - `development_set/`: images used for the current development evaluation.
-- `example_json/`: example JSON input/output structure for the original task format.
 - `output/`: default runtime output folder.
 
 ## How the Pipeline Works

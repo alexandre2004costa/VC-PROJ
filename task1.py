@@ -2883,8 +2883,8 @@ def clean_warped_table_edges(warped_img, rail_width_px=40):
 
 def task_json_main():
     """Run the original JSON-based task entrypoint."""
-    input_json = "example_json/input.json"
-    output_json = "output/output.json"
+    input_json = "input.json"
+    output_json = "output.json"
     debug_dir = "output/debug"
 
     ensure_dir("output")
@@ -2945,9 +2945,9 @@ import os
 import cv2
 import numpy as np
 
-DEFAULT_INPUT_JSON = "example_json/input.json"
+DEFAULT_INPUT_JSON = "input.json"
 DEFAULT_DEBUG_DIR = "output/debug"
-DEFAULT_OUTPUT_JSON = "output/output.json"
+DEFAULT_OUTPUT_JSON = "output.json"
 DEFAULT_TOP_VIEW_DIR = "output/top_views"
 DEFAULT_COLOR_PROTOTYPES_JSON = "output/color_hist_prototypes.json"
 FAMILY_FEATURE_NAMES = [
@@ -4385,7 +4385,7 @@ def build_parser():
 
     eval_parser = subparsers.add_parser("eval", help="Run detailed localization/family evaluation.")
     eval_parser.add_argument("--images-dir", default="development_set")
-    eval_parser.add_argument("--coco-json", default="new/_annotations.coco.json")
+    eval_parser.add_argument("--coco-json", default="development_set/_annotations.coco.json")
     eval_parser.add_argument("--debug-dir", default="eval_output/ball_number_eval")
     eval_parser.add_argument("--iou-threshold", type=float, default=0.3)
     eval_parser.add_argument("--limit", type=int, default=None)
@@ -4393,7 +4393,7 @@ def build_parser():
 
     metrics_parser = subparsers.add_parser("professor-metrics", help="Run professor-style metrics.")
     metrics_parser.add_argument("--images-dir", default="development_set")
-    metrics_parser.add_argument("--coco-json", default="new/_annotations.coco.json")
+    metrics_parser.add_argument("--coco-json", default="development_set/_annotations.coco.json")
     metrics_parser.add_argument("--debug-dir", default="eval_output/professor_metrics")
     metrics_parser.add_argument("--iou-threshold", type=float, default=0.3)
     metrics_parser.add_argument("--class-mode", choices=("family", "family-from-number", "number"), default="family-from-number")
