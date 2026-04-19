@@ -27,7 +27,7 @@ from split_images_by_view import classify_image_path
 IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".bmp", ".webp")
 DEFAULT_IMAGES_DIR = "original" if Path("original").is_dir() else "new"
 DEFAULT_STUDY_NAME = "table_front_quality"
-DEFAULT_STORAGE = "sqlite:///table_quality_optuna.db"
+DEFAULT_STORAGE = "sqlite:///table_front_quality_optuna.db"
 DEFAULT_BEST_PARAMS_OUT = "output/best_front_table_quality_params.json"
 DEFAULT_CARPET_PARAMS_CANDIDATES = (
     "output/best_carpet_detection_params_99.json",
