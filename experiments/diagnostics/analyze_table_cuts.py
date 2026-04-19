@@ -1,3 +1,5 @@
+"""Legacy diagnostic script for table-edge/color-frequency experiments."""
+
 import argparse
 import csv
 from pathlib import Path
@@ -5,8 +7,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from split_images_by_view import classify_image_view
-from table import (
+from experiments.modular_pipeline.split_images_by_view import classify_image_view
+from experiments.modular_pipeline.table import (
     color_frequency_key,
     detect_table,
     model_offsets_by_view,
@@ -27,7 +29,6 @@ EDGE_COLORS = (
 
 
 def collect_images(input_path):
-    # Aceita uma pasta com imagens ou uma pasta com subpastas por categoria.
     input_path = Path(input_path)
     if input_path.is_file():
         return [input_path]
@@ -71,7 +72,6 @@ def put_text(image, text, pos, scale=0.55, color=(255, 255, 255), thickness=1):
 
 
 def fit_image(image, size):
-    # Redimensiona mantendo proporcao e devolve tambem a escala usada.
     target_w, target_h = size
     h, w = image.shape[:2]
     scale = min(target_w / w, target_h / h)
@@ -113,7 +113,6 @@ def outward_edge_data(quad):
         normal = np.array([-edge_dir[1], edge_dir[0]])
         mid = (p1 + p2) / 2
 
-        # Normal virada para fora do pano, nao para o centro.
         if np.dot(normal, mid - centroid) < 0:
             normal = -normal
 
@@ -128,7 +127,6 @@ def edge_color_counts(hsv, p1, p2, normal, max_offset, n_samples=90):
     total = 0
     max_offset = max(8, int(round(max_offset)))
 
-    # Conta as cores numa faixa exterior ao pano, onde esperamos rail/corpo.
     for j in range(n_samples):
         t = j / max(n_samples - 1, 1)
         sample = p1 + t * (p2 - p1)
@@ -155,10 +153,6 @@ def edge_frequency_series(hsv, p1, p2, normal, max_offset, n_samples=90):
     max_offset = max(8, int(round(max_offset)))
     steps = np.arange(1, max_offset + 1, dtype=np.int32)
 
-    # Para cada distancia ao pano guardamos quantas amostras caem em cada cor.
-    # Isto permite desenhar um grafico X/Y:
-    # X = distancia ao pano em pixeis
-    # Y = frequencia relativa dessa cor nessa distancia.
     per_step_counts = []
     total_counts = {}
 
@@ -303,7 +297,6 @@ def draw_cut_debug(display, analyses, scale, x0, y0):
         offset = analysis["refined_offset"]
         color = EDGE_COLORS[analysis["edge_index"]]
 
-        # Desenha amostras do local onde o algoritmo acha que acaba a mesa.
         for j in range(9):
             t = j / 8
             sample = p1 + t * (p2 - p1)
@@ -381,19 +374,16 @@ def draw_xy_plot(panel, analysis, box):
     cv2.rectangle(panel, (x0, y0), (x0 + w, y0 + h), (35, 35, 35), -1)
     cv2.rectangle(panel, (plot_x0, plot_y0), (plot_x0 + plot_w, plot_y0 + plot_h), (65, 65, 65), 1)
 
-    # Grelha horizontal: 0%, 25%, 50%, 75%, 100%.
     for pct in (0.0, 0.25, 0.5, 0.75, 1.0):
         gy = int(round(plot_y0 + plot_h - pct * plot_h))
         cv2.line(panel, (plot_x0, gy), (plot_x0 + plot_w, gy), (48, 48, 48), 1)
         put_text(panel, f"{int(pct * 100)}", (x0 + 8, gy + 4), 0.28, (175, 175, 175), 1)
 
-    # Eixo X com o offset calculado por cor marcado a verde.
     max_step = max(int(steps[-1]), 1)
     refined = float(analysis["refined_offset"])
     refined_x = int(round(plot_x0 + np.clip(refined / max_step, 0, 1) * plot_w))
     cv2.line(panel, (refined_x, plot_y0), (refined_x, plot_y0 + plot_h), (0, 255, 0), 1)
 
-    # Eixo base e labels.
     cv2.line(panel, (plot_x0, plot_y0 + plot_h), (plot_x0 + plot_w, plot_y0 + plot_h), (160, 160, 160), 1)
     cv2.line(panel, (plot_x0, plot_y0), (plot_x0, plot_y0 + plot_h), (160, 160, 160), 1)
     put_text(panel, "Y freq %", (x0 + 4, y0 + 12), 0.30, (210, 210, 210), 1)
@@ -450,7 +440,6 @@ def draw_frequency_panel(panel, analyses):
         )
         draw_xy_plot(panel, analysis, (24, y + 14, panel.shape[1] - 48, 106))
 
-        # Mostra tambem as 3 cores agregadas mais frequentes, para leitura rapida.
         summary_x = 28
         summary_y = y + 142
         for key, count in analysis["counts"][:3]:

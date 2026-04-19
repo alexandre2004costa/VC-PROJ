@@ -1,6 +1,12 @@
+"""Lower-level table geometry helpers.
+
+Contains point ordering, polygon offsets, perspective warping, and older table
+edge/refinement helpers used by ``table_detect.py`` and ``task1.py``.
+"""
+
 import cv2
 import numpy as np
-from split_images_by_view import classify_image_view
+from experiments.modular_pipeline.split_images_by_view import classify_image_view
 
 
 def expand_polygon(approx, expand_px):
@@ -21,7 +27,6 @@ def expand_polygon(approx, expand_px):
         normal = np.array([-edge_dir[1], edge_dir[0]])
         mid = (p1 + p2) / 2
 
-        # A normal tem de apontar para fora da mesa, nao para o centro.
         if np.dot(normal, mid - centroid) < 0:
             normal = -normal
 
@@ -51,22 +56,16 @@ def expand_polygon(approx, expand_px):
 
 def edge_scan_settings(view, edge_mid_y, centroid_y, image_h,
                        base_max_scan_px, base_min_offset_px):
-    # Nas top-down quase so vemos o topo da mesa, por isso a borda exterior
-    # esta perto do pano. Expandir demasiado apanha chao/overlays.
     if view == "top_down":
         return base_max_scan_px, max(8, base_min_offset_px), False
 
     lower_edge = edge_mid_y >= centroid_y
 
-    # Nas front/side a parte preta visivel aparece sobretudo nas arestas mais
-    # baixas da imagem. Nessas deixamos o scan ir mais longe e aceitar preto.
     if view in ("front", "side") and lower_edge:
         view_scale = 0.13 if view == "side" else 0.11
         max_scan_px = max(base_max_scan_px, int(image_h * view_scale))
         return max_scan_px, max(8, base_min_offset_px), True
 
-    # As arestas de cima/longe continuam mais parecidas com uma top-down:
-    # procuramos a borda do rail, mas nao deixamos o preto do fundo dominar.
     if view in ("front", "side"):
         max_scan_px = max(base_max_scan_px, int(image_h * 0.10))
         return max_scan_px, base_min_offset_px, False
@@ -101,7 +100,6 @@ def offset_quad_edges(quad, offsets, image_shape):
         normal = np.array([-edge_dir[1], edge_dir[0]])
         mid = (p1 + p2) / 2
 
-        # A normal correta e a que se afasta do centro do pano.
         if np.dot(normal, mid - centroid) < 0:
             normal = -normal
 
@@ -136,10 +134,6 @@ def model_offsets_by_view(approx_carpet, view):
     if long_side <= 0 or short_side <= 0:
         return None
 
-    # Offsets por ordem: topo, direita, baixo, esquerda.
-    # A ideia e usar o pano como referencia estavel:
-    # - top_down: a mesa e quase so o topo, logo a expansao e simetrica;
-    # - front/side: a parte preta visivel fica sobretudo na aresta de baixo.
     if view == "top_down":
         offsets = [
             0.10 * short_side,
@@ -166,12 +160,6 @@ def model_offsets_by_view(approx_carpet, view):
 
 
 def frequency_profile_for_view(view, edge_index=None):
-    # Perfil de leitura do grafico de frequencia.
-    # A mesma quebra de cor nao significa a mesma coisa em todas as vistas:
-    # - top_down: a borda exterior fica perto do pano e deve ser conservadora;
-    # - front: a face preta aparece em baixo, mas normalmente e curta;
-    # - side: a perspetiva estica a face inferior, por isso procuramos a quebra
-    #   mais cedo e damos mais peso a transicoes consistentes.
     profile = {
         "palette_fraction": 0.24,
         "palette_max_px": 60,
@@ -230,8 +218,6 @@ def frequency_profile_for_view(view, edge_index=None):
         })
 
     if view in ("front", "side") and edge_index == 2:
-        # A aresta de baixo e a unica onde queremos parar na primeira mudanca
-        # forte de frequencia. Nas outras arestas ainda queremos incluir o rail.
         profile.update({
             "search_scale": 0.92 if view == "side" else 1.00,
             "upper_scale": 0.82 if view == "side" else 0.95,
@@ -244,17 +230,12 @@ def frequency_profile_for_view(view, edge_index=None):
 def color_frequency_key(hsv_pixel):
     h_val, s_val, v_val = [int(x) for x in hsv_pixel]
 
-    # Em zonas muito escuras o Hue deixa de ser estavel. Agrupamos esses
-    # pixeis como "preto/cinzento escuro" para apanhar a parte preta da mesa.
     if v_val < 70 and s_val < 120:
         return ("dark", v_val // 18)
 
-    # Rails cinzentos tambem nao devem depender muito do Hue.
     if s_val < 75:
         return ("gray", v_val // 24)
 
-    # Para cores saturadas, quantizamos HSV. Isto reduz ruido e reflexos:
-    # cores parecidas caem no mesmo balde de frequencia.
     return ("hsv", h_val // 10, s_val // 32, v_val // 32)
 
 
@@ -263,9 +244,6 @@ def collect_edge_palette(hsv, p1, p2, normal, max_offset, n_samples=70):
     counts = {}
     total = 0
 
-    # Aprende a paleta na faixa onde esperamos que esteja a mesa. Como a faixa
-    # nasce encostada ao pano, as cores mais frequentes tendem a ser rail/corpo
-    # da mesa e nao o fundo.
     palette_stop = max(8, int(max_offset))
     for j in range(n_samples):
         t = j / max(n_samples - 1, 1)
@@ -277,8 +255,6 @@ def collect_edge_palette(hsv, p1, p2, normal, max_offset, n_samples=70):
                 continue
 
             h_val, s_val, v_val = hsv[py, px]
-            # Ignora letras/brilhos muito claros, que aparecem pouco e podiam
-            # puxar a paleta para logos/overlays.
             if v_val > 235 and s_val < 60:
                 continue
 
@@ -294,8 +270,6 @@ def collect_edge_palette(hsv, p1, p2, normal, max_offset, n_samples=70):
     covered = 0
 
     for key, count in sorted_counts:
-        # Mantem as cores realmente frequentes. O limite baixo deixa entrar a
-        # parte preta quando ela existe so numa das faces da mesa.
         if count / total < 0.008 and len(palette) >= 6:
             break
         palette.add(key)
@@ -314,8 +288,6 @@ def key_matches_palette(key, palette):
     if kind not in ("dark", "gray"):
         return False
 
-    # Para preto/cinzento permitimos o balde vizinho de luminosidade, porque a
-    # mesma face da mesa varia bastante com sombra e reflexo.
     key_level = key[1]
     for palette_key in palette:
         if palette_key[0] == kind and abs(palette_key[1] - key_level) <= 1:
@@ -341,8 +313,6 @@ def distance_color_counts(hsv, p1, p2, normal, max_offset, n_samples):
                 continue
 
             h_val, s_val, v_val = hsv[py, px]
-            # Letras/reflexos claros aparecem como picos isolados e nao devem
-            # definir onde acaba a mesa.
             if v_val > 235 and s_val < 60:
                 continue
 
@@ -422,8 +392,6 @@ def first_stable_frequency_change(counts_by_step, expected_offset, min_offset,
 
     profile = frequency_profile_for_view(view, edge_index)
 
-    # A paleta de referencia e aprendida numa faixa curta logo fora do pano:
-    # isto costuma ser o rail/topo da mesa, antes da face vertical de baixo.
     band_start = 2
     band_end = min(
         max_offset,
@@ -450,9 +418,6 @@ def first_stable_frequency_change(counts_by_step, expected_offset, min_offset,
     if baseline < profile["baseline_min"]:
         return None
 
-    # Comecamos a procurar depois da faixa usada para aprender a cor, mas nao
-    # demasiado longe: em front/side a parte de baixo que queremos cortar pode
-    # aparecer cedo, logo apos o rail.
     stable_window = max(
         int(profile["stable_min_px"]),
         min(
@@ -502,8 +467,6 @@ def first_stable_frequency_change(counts_by_step, expected_offset, min_offset,
         reference_before_ratio = reference_before / stable_window
         non_reference_after_ratio = non_reference_after / stable_window
 
-        # So aceitamos uma transicao se antes ainda parecia mesa/rail, depois
-        # outra cor passa a dominar, e ha uma queda real no grafico.
         if avg_before < baseline * 0.45:
             continue
         if drop < min_drop:
@@ -513,9 +476,6 @@ def first_stable_frequency_change(counts_by_step, expected_offset, min_offset,
         if reference_before_ratio < profile["before_min"]:
             continue
 
-        # Pontuacao: privilegia quedas fortes e mudanca dominante consistente.
-        # Um pequeno bonus para cortes mais cedo evita engolir a face vertical
-        # quando ha duas quebras plausiveis.
         early_bonus = 1.0 - (step / max(search_end, 1))
         score = (
             drop
@@ -542,9 +502,6 @@ def offset_from_color_frequency(hsv, p1, p2, normal, expected_offset,
     profile = frequency_profile_for_view(view, edge_index)
     palette_limit = expected_offset
     if cut_on_frequency_change:
-        # Para o corte por mudanca de frequencia, a paleta tem de vir so do
-        # topo/rail inicial. Se aprendesse a faixa toda, tambem incluiria a
-        # face inferior e deixaria de ver a quebra.
         palette_limit = max(
             8,
             min(
@@ -635,8 +592,6 @@ def offset_from_color_frequency(hsv, p1, p2, normal, expected_offset,
     if len(offsets) < max(5, n_samples // 5):
         return expected_offset
 
-    # A mediana e mais estavel que a media quando uma mao/taco/logo atravessa
-    # algumas das amostras.
     offset = float(np.median(offsets))
     return float(np.clip(offset, lower_limit, upper_limit))
 
@@ -651,7 +606,6 @@ def estimate_table_quad_by_view(image, approx_carpet, view, scan_quad=None):
     else:
         image_shape = image
 
-    # Se so recebemos o shape, nao ha cores para contar; fica o modelo base.
     if not hasattr(image, "shape") or len(image.shape) < 3:
         model_quad = offset_quad_edges(approx_carpet, offsets, image_shape)
         return model_quad if model_quad is not None else scan_quad
@@ -676,13 +630,8 @@ def estimate_table_quad_by_view(image, approx_carpet, view, scan_quad=None):
         if np.dot(normal, mid - centroid) < 0:
             normal = -normal
 
-        # Nas vistas front/side, so a aresta de baixo deve cortar na primeira
-        # mudanca de frequencia. As outras arestas ainda precisam de incluir o
-        # rail completo, por isso usam a continuidade da paleta.
         cut_on_change = view in ("front", "side") and i == 2
 
-        # A frequencia de cor refina o offset esperado, mas fica limitada ao
-        # intervalo plausivel para nao fugir para chao/fundo com cor parecida.
         refined_offsets.append(
             offset_from_color_frequency(
                 hsv,
@@ -715,10 +664,8 @@ def fit_line_ransac(points, edge_dir, normal, carpet_mid,
     if len(points) < 2:
         return None
 
-    # Project every hit point onto the normal axis → scalar offset from carpet mid
     offsets = np.array([np.dot(p - carpet_mid, normal) for p in points])
 
-    # Only consider candidates that are far enough from the carpet edge
     valid_mask = offsets >= min_offset_px
     valid_offsets = offsets[valid_mask]
 
@@ -729,22 +676,18 @@ def fit_line_ransac(points, edge_dir, normal, carpet_mid,
     best_inliers   = 0
 
     for _ in range(n_iter):
-        # Pick a random candidate offset from the valid hits
         candidate = float(np.random.choice(valid_offsets))
 
-        # Count how many (all) offsets are within thresh of this candidate
         inliers = int(np.sum(np.abs(offsets - candidate) <= inlier_thresh_px))
 
         if inliers > best_inliers:
             best_inliers = inliers
             best_offset  = candidate
 
-    # Refine: recompute mean offset of all inliers around the winner
     if best_offset is not None:
         inlier_mask    = np.abs(offsets - best_offset) <= inlier_thresh_px
         best_offset    = float(np.mean(offsets[inlier_mask]))
 
-        # Final minimum distance check after refinement
         if best_offset < min_offset_px:
             best_offset = None
 
@@ -776,16 +719,12 @@ def detect_table_edges(image, approx_carpet, max_scan_px=120, n_samples=50,
             return False
         h_val, s_val, v_val = hsv[py, px]
 
-        # Felt azul: e a pista mais fiavel para encontrar a mesa.
         if 90 <= h_val <= 125 and s_val >= 80 and v_val >= 35:
             return True
 
-        # Rail cinzento/escuro: inclui a borda superior da mesa.
         if s_val <= 95 and 25 <= v_val <= 210:
             return True
 
-        # Parte preta lateral/frontal: so ativamos em arestas visiveis de
-        # front/side. Mantemos a saturacao baixa para nao apanhar chao azul.
         if allow_dark_body and s_val <= 70 and 10 <= v_val <= 95:
             return True
         return False
@@ -837,8 +776,6 @@ def detect_table_edges(image, approx_carpet, max_scan_px=120, n_samples=50,
                 if step < edge_min_offset:
                     continue
 
-                # Pequenas falhas isoladas podem ser logos, buracos ou reflexos.
-                # So fechamos a borda depois de alguns pixeis seguidos fora.
                 misses_after_table += 1
                 if misses_after_table >= 3:
                     hit = last_table_probe if last_table_probe is not None else probe - normal
@@ -851,7 +788,6 @@ def detect_table_edges(image, approx_carpet, max_scan_px=120, n_samples=50,
         debug_rays.append(edge_rays)
 
         if len(transition_pts) < 2:
-            # Not enough hits — fall back to carpet edge + minimum offset
             fallback_anchor = carpet_mid + normal * edge_min_offset
             fitted_lines.append((fallback_anchor, edge_dir))
             continue
@@ -863,7 +799,6 @@ def detect_table_edges(image, approx_carpet, max_scan_px=120, n_samples=50,
         )
 
         if best_offset is None:
-            # RANSAC found nothing valid — use minimum offset as fallback
             best_offset = float(edge_min_offset)
 
         new_anchor = carpet_mid + normal * best_offset
@@ -909,8 +844,6 @@ def detect_table(image):
 
     hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
 
-    # Classifica a vista automaticamente; isto muda so a forma como a borda
-    # exterior e procurada. A deteção do pano continua a ser visual.
     try:
         view = classify_image_view(image)
     except Exception:
@@ -997,8 +930,6 @@ def detect_table(image):
         scan_quad=scan_expanded,
     )
 
-    # Fallback: se o scan falhar, fazemos uma expansao geometrica simples.
-    # Nas front/side damos mais margem porque a parte preta da mesa e visivel.
     if approx_expanded is None:
         fallback_expand = 42 if view in ("front", "side") else 26
         approx_expanded = expand_polygon(approx_carpet, fallback_expand)
@@ -1017,25 +948,17 @@ def order_points(pts):
     """
     pts = pts.astype("float32")
     
-    # 1. Centróide do quadrilátero
     center = pts.mean(axis=0)
     
-    # 2. Ângulo de cada ponto em relação ao centro (em radianos)
-    #    atan2 devolve ângulos de -π a π, começando às 3h (eixo X positivo)
     angles = np.arctan2(pts[:, 1] - center[1], pts[:, 0] - center[0])
     
-    # 3. Ordenar os pontos no sentido horário começando pelo que tem menor ângulo
-    #    (que em coordenadas de imagem — Y invertido — corresponde ao Topo-Direita)
     sorted_idx = np.argsort(angles)
     pts = pts[sorted_idx]
     
-    # 4. Rodar o array até o Topo-Esquerda ficar na posição 0
-    #    O TL é o ponto com a menor soma X+Y (mais próximo da origem da imagem)
     sums = pts.sum(axis=1)
     tl_idx = np.argmin(sums)
     pts = np.roll(pts, -tl_idx, axis=0)
     
-    # Agora a ordem é garantidamente: [TL, TR, BR, BL]
     return pts
 
 def warp_table(image, table_quad):
@@ -1045,7 +968,6 @@ def warp_table(image, table_quad):
     maxWidth = 1000
     maxHeight = 500
 
-    # Maps corners to rotate the table 90 degrees clockwise into the 2:1 canvas
     dst = np.array([
         [0, maxHeight - 1],            # Top-Left (image) -> Bottom-Left (warped)
         [0, 0],                        # Top-Right (image) -> Top-Left (warped)
