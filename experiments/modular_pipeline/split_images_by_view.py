@@ -1,3 +1,9 @@
+"""View classification helpers for pool-table images.
+
+Extracts simple felt/table geometry features and assigns each image to
+``front``, ``side``, or ``top_down`` for view-specific parameters.
+"""
+
 import argparse
 import json
 import shutil
@@ -13,13 +19,9 @@ CATEGORIES = ("front", "side", "top_down")
 
 
 def build_felt_mask(image):
-    # A mesa do dataset tem felt azul. 
-    # Começamos por isolar automaticamente esses tons em HSV.
     hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
     mask = cv2.inRange(hsv, np.array([80, 35, 45]), np.array([112, 255, 255]))
 
-    # Fecha pequenos buracos e remove ruído, para o felt ficar como uma região
-    # grande e contínua. Isto torna as medidas geométricas mais estáveis.
     kernel = np.ones((9, 9), np.uint8)
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel, iterations=2)
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel, iterations=1)
@@ -27,8 +29,6 @@ def build_felt_mask(image):
 
 
 def largest_contour(mask):
-    # A maior mancha azul deve corresponder ao felt da mesa. Objetos pequenos,
-    # overlays ou reflexos ficam para trás por terem área muito menor.
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     if not contours:
         return None
@@ -36,8 +36,6 @@ def largest_contour(mask):
 
 
 def long_side_angle(rect):
-    # O OpenCV devolve o ângulo do retângulo mínimo de forma pouco intuitiva.
-    # Normalizamos para obter o ângulo do lado maior da mesa face à horizontal.
     (_, _), (width, height), angle = rect
     if width < height:
         angle += 90
@@ -48,9 +46,6 @@ def long_side_angle(rect):
 
 
 def line_orientation_ratios(mask, min_line_length):
-    # As arestas da mesa ajudam a distinguir perspetivas:
-    # - top-down tem sobretudo linhas horizontais/verticais;
-    # - vistas laterais tendem a ter muitas diagonais por causa da perspetiva.
     edges = cv2.Canny(mask, 50, 150)
     lines = cv2.HoughLinesP(
         edges,
@@ -88,8 +83,6 @@ def line_orientation_ratios(mask, min_line_length):
 
 
 def extract_view_features_from_image(image):
-    # Extrai medidas visuais da mesa sem usar qualquer informacao do nome.
-    # Estas features sao depois usadas pelas regras de classificacao.
     image_h, image_w = image.shape[:2]
     mask = build_felt_mask(image)
     contour = largest_contour(mask)
@@ -115,11 +108,6 @@ def extract_view_features_from_image(image):
         min(image_w, image_h) // 8,
     )
 
-    # area_ratio: quanto da imagem é ocupado pelo felt.
-    # aspect_ratio: quão comprida/estreita a mesa parece.
-    # extent: quão cheio é o bounding box; perto de 1 indica retângulo limpo.
-    # top/bottom/center_y: posição vertical da mesa na imagem.
-    # horizontal/diagonal_lines: orientação dominante das arestas detetadas.
     return {
         "area_ratio": contour_area / (image_w * image_h),
         "aspect_ratio": long_side / short_side if short_side else 0.0,
@@ -146,8 +134,6 @@ def classify_view(features):
     if features is None:
         return "unknown"
 
-    # Vista de cima: o felt aparece como um retângulo compacto, quase sem
-    # diagonais fortes. Por isso exigimos extent alto e muitas linhas horizontais.
     if (
         features["extent"] >= 0.85
         and features["horizontal_lines"] >= 0.70
@@ -155,9 +141,6 @@ def classify_view(features):
     ):
         return "top_down"
 
-    # Vista lateral: a mesa costuma parecer mais comprida/estreita, mais baixa
-    # na imagem, e com diagonais fortes nas laterais por causa da perspetiva.
-    # Usamos três critérios alternativos para apanhar variações de zoom/crop.
     is_side_by_shape = (
         features["area_ratio"] < 0.39
         and features["aspect_ratio"] >= 2.50
@@ -176,8 +159,6 @@ def classify_view(features):
     if is_side_by_shape or is_side_by_position or is_side_by_diagonals:
         return "side"
 
-    # Se não for claramente top-down nem side, fica como front/broadcast:
-    # vista mais frontal da mesa, normalmente com a borda perto do fundo.
     return "front"
 
 
@@ -190,7 +171,6 @@ def classify_image_path(image_path):
 
 
 def collect_images(input_dir):
-    # Só considera ficheiros de imagem diretamente dentro da pasta indicada.
     return sorted(
         path
         for path in input_dir.iterdir()
@@ -199,8 +179,6 @@ def collect_images(input_dir):
 
 
 def split_images(input_dir, output_dir, move=False):
-    # Processa cada imagem, classifica-a visualmente e copia/move para a pasta
-    # da categoria correspondente. O manifest guarda a decisão final.
     manifest = {
         "input_dir": str(input_dir),
         "output_dir": str(output_dir),

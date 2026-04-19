@@ -1,3 +1,5 @@
+"""Build hue-histogram color prototypes from labeled ball crops/images."""
+
 import argparse
 import json
 import os
@@ -6,7 +8,7 @@ from typing import Dict, List, Optional
 import cv2
 import numpy as np
 
-from ball_number_detect import summarize_ball_roi
+from experiments.modular_pipeline.ball_number_detect import summarize_ball_roi
 
 DEFAULT_INPUT_DIR = "color_prototypes"
 DEFAULT_OUTPUT_JSON = "output/color_hist_prototypes.json"

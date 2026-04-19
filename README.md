@@ -1,61 +1,128 @@
-# TASK 1
+# 8-Ball Pool Detection and Classification
 
-## Input
-- Image of 8-ball pool table
+Classical computer vision project for detecting billiard balls in 8-ball pool images and assigning each detected ball to a number/family.
 
-## Output
-- Total number of balls on the table
-- Position of the balls on the image (bounding boxes)
-- Number of each ball
-- Top-view of the table
+The current pipeline detects the table, segments ball candidates, filters/splits contours, extracts handcrafted color features from each ball ROI, assigns ball identities, and evaluates the output against COCO-style annotations.
 
-## Dataset
-- [Roboflow Dataset](https://universe.roboflow.com/bachelorthesis/8-ball-pool-l530o)
+## Quick Start
 
-## Main Goals
-- Bounding Box Detection
-- Top-View of the Table
+From the project root:
 
-## Notes
-- Ball numbers can be obtained based on their colour
-- Consider the cue (white) ball to be zero
+```powershell
+cd C:\Users\filip\OneDrive\Desktop\M.IA\VC\VC-PROJ
+```
 
-## Dataset and Evaluation
-- 50 images randomly chosen from a public dataset
-- The results will be tested in 10 undisclosed images
+Create and activate a virtual environment if needed:
 
-## Deliverables
-- Short report (2 pages max) presenting the methodology and some results
-- Python script (only one file)
+```powershell
+python -m venv venv
+.\venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+```
 
-## Deadline
-- April 17, 23:59 AoE
+Run the self-contained detector/classifier on the development set:
 
-## Expected Processing
-### Input
-- List of images
+```powershell
+.\venv\Scripts\python.exe -X utf8 task1.py development_set --debug-dir output/ball_number_debug --top-view-dir output/top_views --output-json output/ball_numbers.json
+```
 
-### Output
-- List of results
+Run exactly in the task/example-JSON style:
 
-### Constraints
-- Image processing pipeline using only OpenCV and other common libraries, like `numpy` and `matplotlib`
+```powershell
+.\venv\Scripts\python.exe -X utf8 task1.py
+```
 
-### Additional Output
-- Directory with top-view images:
-  - `<image1_name>.jpg`
-  - `<image2_name>.jpg`
-  - `...`
-  - `<imageN_name>.jpg`
+By default this reads `example_json/input.json` and writes `output/output.json`.
 
-## Grading
-- Task 1 accounts for 40% of the overall project grade
-- Elements being considered:
-  - Methodology
-  - Report
-  - Quality of the results
+Run the detailed number/family evaluation:
 
-## Important Remarks
-- Follow strictly the JSON structure for the input and output files
-- It is okay to use AI tools while developing your work, but it is not okay to use them without acknowledging it
-- All members of the group are expected to understand the methodology and the submitted code
+```powershell
+.\venv\Scripts\python.exe -X utf8 task1.py eval --images-dir development_set --coco-json new/_annotations.coco.json --debug-dir eval_output/ball_number_eval_development --iou-threshold 0.3
+```
+
+Run the professor-style metrics:
+
+```powershell
+.\venv\Scripts\python.exe -X utf8 task1.py professor-metrics --images-dir development_set --coco-json new/_annotations.coco.json --debug-dir eval_output/professor_metrics_development --iou-threshold 0.3 --compare-baseline
+```
+
+## Main Outputs
+
+- `output/ball_numbers.json`: predictions produced by `task1.py`.
+- `output/top_views/`: one top-view image per input image, using the original image stem as filename.
+- `output/ball_number_debug/`: images with final numbered detections.
+- `eval_output/ball_number_eval_development/`: evaluation overlays, masks, and debug images for the development set.
+- `eval_output/professor_metrics_development/`: debug images generated while computing professor-style metrics.
+
+## Current Development-Set Results
+
+Evaluation was run with `--iou-threshold 0.3` on `development_set` using `new/_annotations.coco.json`.
+
+| Metric | Value |
+| --- | ---: |
+| GT balls | 560 |
+| Predicted balls | 535 |
+| Correctly localized balls | 521 |
+| Localization false positives | 14 |
+| Missed localizations | 39 |
+| Localization precision | 0.974 |
+| Localization recall | 0.930 |
+| Localization F1 | 0.952 |
+| Correct family detections | 485 |
+| Family type mismatches | 36 |
+| Family precision | 0.907 |
+| Family recall | 0.866 |
+| Family F1 | 0.886 |
+| Invalid numbers | 20 |
+| Duplicate numbers | 0 |
+
+Professor-style metrics:
+
+| Metric | Value |
+| --- | ---: |
+| Ball Count MAE | 0.8600 |
+| Ball Count Accuracy | 0.4200 |
+| BBox Detection IoU | 0.7635 |
+| Average undetected balls | 7.14% |
+| Average correctly classified balls | 84.45% |
+| Average incorrectly classified balls | 8.40% |
+
+## File Map
+
+### Main Pipeline
+
+- `task1.py`: self-contained final submission file. It includes view classification, table detection, ball segmentation, ROI feature extraction, ball-number classification, consistency assignment, JSON output, and debug image generation.
+
+### Built-In Modes
+
+- `python task1.py`: default submission run; reads `example_json/input.json` and writes `output/output.json`.
+- `python task1.py run ...`: explicit submission mode with optional image/folder inputs.
+- `python task1.py eval ...`: detailed localization and number-derived family evaluation.
+- `python task1.py professor-metrics ...`: professor-style metric report.
+
+## Data Folders
+
+- `development_set/`: images used for the current development evaluation.
+- `example_json/`: example JSON input/output structure for the original task format.
+- `output/`: default runtime output folder.
+
+## How the Pipeline Works
+
+1. `task1.py` collects input images.
+2. For each image, it calls its bundled `process_image` localization function.
+3. `process_image` estimates the table/carpet region with the bundled table detector.
+4. The bundled ball detector segments non-felt regions inside the table, filters candidates with perspective-aware size checks, and tries to split merged blobs.
+5. The final classifier crops each detected ball and extracts HSV/brightness features from circular masks.
+6. Cue and black balls are handled with brightness/darkness guards.
+7. The remaining balls are classified as solid/striped and matched to color templates.
+8. A final consistency pass avoids duplicate assigned numbers where possible.
+
+## Optional Dependencies
+
+The main detector and evaluation scripts use the packages in `requirements.txt`.
+
+The tuning scripts also require `optuna`. Install it only if you want to run:
+
+```powershell
+pip install optuna
+```

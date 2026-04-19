@@ -1,3 +1,5 @@
+"""Small dataset helper for matching/copying images and annotations."""
+
 import os
 import shutil
 
@@ -14,7 +16,6 @@ def match_and_copy_annotations(images_dir, annotations_dir, output_dir):
     """
     os.makedirs(output_dir, exist_ok=True)
 
-    # Build prefix map from your images: prefix -> filename
     image_prefixes = list()
     for fname in os.listdir(images_dir):
         if fname.lower().endswith((".jpg", ".jpeg", ".png")):
@@ -22,7 +23,6 @@ def match_and_copy_annotations(images_dir, annotations_dir, output_dir):
             image_prefixes.append(prefix)
 
     print(image_prefixes)
-    # Find matching annotations by prefix
     matched   = []
     unmatched = []
 
@@ -48,7 +48,6 @@ def match_and_copy_annotations(images_dir, annotations_dir, output_dir):
     return matched
 
 
-# Run it
 matched = match_and_copy_annotations(
     images_dir       = "development_set",
     annotations_dir  = "original_images/train",

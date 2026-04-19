@@ -1,4 +1,6 @@
 """
+Interactive visual tuner for table/ball segmentation parameters.
+
 Ball Detection Parameter Tuner
 ================================
 Three windows:
@@ -19,11 +21,10 @@ import numpy as np
 import os
 import sys
 import json
-from table_detect import detect_table
+from experiments.modular_pipeline.table_detect import detect_table
 
-from ball import build_mask, filter_contours
+from experiments.modular_pipeline.ball import build_mask, filter_contours
 
-# ── View modes ────────────────────────────────────────────────────────────────
 VIEW_RESULT   = 0   # final detections on original image
 VIEW_MASK     = 1   # binary ball mask after felt/dark removal
 VIEW_CONTOURS = 2   # all contours before filtering, color coded by rejection reason
@@ -44,7 +45,6 @@ def put_text(img, text, pos, scale=0.55, thickness=1):
     cv2.putText(img, text, pos, cv2.FONT_HERSHEY_SIMPLEX, scale, (0,0,0),       thickness)
 
 
-# ── Default parameter values ──────────────────────────────────────────────────
 MASK_DEFAULTS = {
     "felt_h_margin": 8,
     "felt_s_margin": 40,
@@ -63,14 +63,12 @@ CONTOUR_DEFAULTS = {
     "aspect_max":      400,  # 4.00
 }
 
-# ── Global state ──────────────────────────────────────────────────────────────
 state = {
     "view":        VIEW_RESULT,
     "image_idx":   0,
     "image":       None,
     "table_quad":  None,
     "images":      [],
-    # window names
     "win_view":    "[ Viewer ]  V=cycle view  N/P=image  S=save  Q=quit",
     "win_mask":    "Mask Parameters",
     "win_contour": "Contour Filter Parameters",
@@ -89,7 +87,6 @@ table_params = dict(
 )
 
 
-# ── Read all trackbar values ──────────────────────────────────────────────────
 def get_mask_params():
     w = state["win_mask"]
     return {
@@ -120,15 +117,11 @@ def build_displays(image, table_quad, carpet_quad, mp, cp):
     ball_mask, hsv, pts, felt_h, felt_s, felt_v = build_mask(image, mask_quad, mp)
     accepted, rejected = filter_contours(ball_mask, mask_quad, cp, hsv_image=hsv)
 
-    # Helper: draw both quads on any image
     def draw_quads(img):
-        # Table quad in blue (expanded)
         cv2.polylines(img, [pts], True, (255, 0, 0), 2)
-        # Carpet quad in yellow (original detection)
         if carpet_quad is not None:
             cv2.polylines(img, [carpet_quad], True, (0, 255, 255), 2)
 
-    # ── VIEW_RESULT ────────────────────────────────────────────────────────────
     result_img = image.copy()
     for (x, y, bw, bh, bcx, bcy) in accepted:
         cv2.rectangle(result_img, (x, y), (x+bw, y+bh), (0, 255, 0), 2)
@@ -144,7 +137,6 @@ def build_displays(image, table_quad, carpet_quad, mp, cp):
     for i, ln in enumerate(lines_r):
         put_text(result_img, ln, (10, 22 + i*22), scale=0.55)
 
-    # ── VIEW_MASK ──────────────────────────────────────────────────────────────
     mask_img = cv2.cvtColor(ball_mask, cv2.COLOR_GRAY2BGR)
     for (x, y, bw, bh, bcx, bcy) in accepted:
         cv2.rectangle(mask_img, (x, y), (x+bw, y+bh), (0, 255, 0), 2)
@@ -153,7 +145,6 @@ def build_displays(image, table_quad, carpet_quad, mp, cp):
     put_text(mask_img, f"Green boxes = passing contour filters ({len(accepted)} balls)", (10, 44), scale=0.55)
     put_text(mask_img, f"Blue = table quad  Yellow = carpet quad", (10, 66), scale=0.55)
 
-    # ── VIEW_CONTOURS ─────────────────────────────────────────────────────────
     contour_img = image.copy()
     reason_colors = {
         "tiny":         (80,  80,  80),
@@ -195,7 +186,6 @@ def build_displays(image, table_quad, carpet_quad, mp, cp):
     return ball_mask, result_img, mask_img, contour_img, len(accepted)
 
 
-# ── Refresh the viewer window ─────────────────────────────────────────────────
 def refresh(_=None):
     if state["image"] is None or state["table_quad"] is None:
         return
@@ -245,9 +235,7 @@ def save_params():
     print(json.dumps(out, indent=2))
 
 
-# ── Main ──────────────────────────────────────────────────────────────────────
 def main():
-    # Collect images
     if len(sys.argv) > 1:
         path = sys.argv[1]
         if os.path.isdir(path):
@@ -274,17 +262,14 @@ def main():
 
     print(f"Found {len(state['images'])} images\n")
 
-    # ── Create windows ─────────────────────────────────────────────────────────
     cv2.namedWindow(state["win_view"],    cv2.WINDOW_NORMAL)
     cv2.namedWindow(state["win_mask"],    cv2.WINDOW_NORMAL)
     cv2.namedWindow(state["win_contour"], cv2.WINDOW_NORMAL)
     cv2.resizeWindow(state["win_mask"],    480, 400)
     cv2.resizeWindow(state["win_contour"], 480, 380)
 
-    # ── Mask parameter trackbars ───────────────────────────────────────────────
     wm = state["win_mask"]
     mask_trackbars = [
-        # name               window  default                          max   cb
         ("felt_h_margin", wm, MASK_DEFAULTS["felt_h_margin"],  30,  refresh),
         ("felt_s_margin", wm, MASK_DEFAULTS["felt_s_margin"],  120, refresh),
         ("felt_v_margin", wm, MASK_DEFAULTS["felt_v_margin"],  120, refresh),
@@ -296,7 +281,6 @@ def main():
     for nm, win, default, maxval, cb in mask_trackbars:
         cv2.createTrackbar(nm, win, default, maxval, cb)
 
-    # ── Contour filter trackbars ───────────────────────────────────────────────
     wc = state["win_contour"]
     contour_trackbars = [
         ("min_abs_area", wc, CONTOUR_DEFAULTS["min_abs_area"],    2000, refresh),
@@ -308,7 +292,6 @@ def main():
     for nm, win, default, maxval, cb in contour_trackbars:
         cv2.createTrackbar(nm, win, default, maxval, cb)
 
-    # ── Load first image ───────────────────────────────────────────────────────
     load_image(state["images"][0])
 
     print("Controls:")

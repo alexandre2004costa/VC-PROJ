@@ -1,10 +1,12 @@
+"""Export and filter ball crops used to build color prototype histograms."""
+
 import argparse
 import os
 from typing import Dict, List, Tuple
 
 import cv2
 
-from ball_number_detect import (
+from experiments.modular_pipeline.ball_number_detect import (
     collect_images,
     detect_ball_numbers,
     score_ball_color_candidates,

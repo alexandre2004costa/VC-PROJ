@@ -1,0 +1,17 @@
+{
+  "include": [
+    "."
+  ],
+  "exclude": [
+    "venv",
+    "__pycache__",
+    "output",
+    "eval_output",
+    "artifacts"
+  ],
+  "extraPaths": [
+    "."
+  ],
+  "reportMissingImports": true,
+  "reportMissingModuleSource": false
+}
