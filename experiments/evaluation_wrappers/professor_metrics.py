@@ -1,10 +1,16 @@
+"""Professor-style metric computation.
+
+Evaluates ball count, bounding-box IoU, missed detections, and classification
+percentages in the format used for the project baseline comparison.
+"""
+
 import argparse
 import contextlib
 import io
 import os
 
-from ball_number_detect import collect_images, detect_ball_numbers
-from evaluation import (
+from task1 import collect_images, detect_ball_numbers
+from experiments.evaluation_wrappers.evaluation import (
     BALL_CATEGORIES,
     compute_iou,
     get_gt_boxes_for_image,

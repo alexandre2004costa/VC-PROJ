@@ -1,10 +1,17 @@
+"""Detailed evaluation for numbered ball predictions.
+
+The ground truth contains families instead of exact numbers, so this evaluator
+converts predicted numbers back to families and reports localization, family
+classification, number validity, and per-family recall.
+"""
+
 import argparse
 import os
 
 import cv2
 
-from ball_number_detect import collect_images, detect_ball_numbers
-from evaluation import (
+from task1 import collect_images, detect_ball_numbers
+from experiments.evaluation_wrappers.evaluation import (
     BALL_CATEGORIES,
     compute_iou,
     get_gt_boxes_for_image,

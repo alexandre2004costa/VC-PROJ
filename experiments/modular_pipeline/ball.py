@@ -1,3 +1,10 @@
+"""Ball segmentation and contour filtering utilities.
+
+Builds the non-felt mask inside the table, filters candidate blobs using
+perspective-aware size estimates, rejects pocket/edge artifacts, and splits
+merged contours before returning final bounding boxes.
+"""
+
 import cv2
 import numpy as np
 import os
@@ -45,8 +52,6 @@ def get_expected_ball_area(cx, cy, table_quad):
     """
     pts = table_quad.reshape(-1, 2).astype(np.float32)
 
-    # Find top and bottom edges of the table
-    # Top edge = two points with smallest y values
     sorted_by_y = pts[np.argsort(pts[:, 1])]
     top_pts    = sorted_by_y[:2]  # smallest y = top of image = far from camera
     bottom_pts = sorted_by_y[2:]  # largest y = bottom of image = close to camera
@@ -57,13 +62,10 @@ def get_expected_ball_area(cx, cy, table_quad):
     top_width    = np.linalg.norm(top_pts[1]    - top_pts[0])
     bottom_width = np.linalg.norm(bottom_pts[1] - bottom_pts[0])
 
-    # How far is this point between top and bottom? 0.0 = top, 1.0 = bottom
     t = np.clip((cy - top_y) / (bottom_y - top_y), 0.0, 1.0)
 
-    # Interpolate expected table width at this y position
     expected_width = top_width + t * (bottom_width - top_width)
 
-    # Ball diameter is ~1/18 of table width at that depth
     expected_diameter = expected_width / 18.0
     expected_area     = np.pi * (expected_diameter / 2) ** 2
 
@@ -75,14 +77,11 @@ def detect_dark_balls(image, table_mask, hsv, pts):
     Looks for dark circular blobs inside the table that were
     removed by the dark mask in the main pass.
     """
-    # Isolate dark regions inside table only
     lower_dark = np.array([0,   0,  0])
     upper_dark = np.array([180, 255, 60])  # V<60 = dark
     dark_blob_mask = cv2.inRange(hsv, lower_dark, upper_dark)
     dark_blob_mask = cv2.bitwise_and(dark_blob_mask, dark_blob_mask, mask=table_mask)
 
-    # Remove the table rails (very thin dark border) using erosion
-    # Rails are at the edges of the table mask — erode to remove them
     eroded_table = cv2.erode(table_mask, 
                              cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (20, 20)))
     dark_blob_mask = cv2.bitwise_and(dark_blob_mask, dark_blob_mask, mask=eroded_table)
@@ -166,7 +165,6 @@ def detect_balls(image, table_quad, debug_dir, name, ext,
     print(f"[{name}] Detected {len(balls)} balls")
     return balls
 
-# ── Stage 1: build the binary ball mask ───────────────────────────────────────
 def build_mask(image, table_quad, mp):
     h, w = image.shape[:2]
     pts  = table_quad.reshape(-1, 2).astype(np.int32)
@@ -212,7 +210,6 @@ def build_mask(image, table_quad, mp):
     return ball_mask, hsv, pts, felt_h, felt_s, felt_v
 
 
-# ── Stage 2: filter contours ──────────────────────────────────────────────────
 def estimate_merge_count(area_ratio, size_ratio):
     if area_ratio >= 3.30 or size_ratio >= 2.90:
         return 4
@@ -561,9 +558,6 @@ def filter_contours(ball_mask, table_quad, cp, hsv_image=None):
         x, y, bw, bh = cv2.boundingRect(cnt)
         bcx, bcy = x + bw // 2, y + bh // 2
 
-        # Rail and pocket artifacts tend to hug the table border. Use the
-        # perspective-estimated ball diameter to reject blobs that sit too
-        # close to the cushion to be a valid centered ball.
         _, expected_diameter = get_expected_ball_area(bcx, bcy, table_quad)
         edge_dist = cv2.pointPolygonTest(table_poly, (float(bcx), float(bcy)), True)
         if pocket_centers:
@@ -581,7 +575,6 @@ def filter_contours(ball_mask, table_quad, cp, hsv_image=None):
             rejected.append((x, y, bw, bh, f"edge={edge_dist:.1f}"))
             continue
 
-        # Absolute area range
         if area < cp["min_abs_area"]:
             rejected.append((x, y, bw, bh, "tiny"))
             continue

@@ -1,3 +1,5 @@
+"""Shared COCO loading, IoU, and baseline evaluation helpers."""
+
 import os
 import json
 import cv2
@@ -19,7 +21,6 @@ ASPECT_MIN     = 47
 ASPECT_MAX     = 201
 
 
-# ── Load COCO annotations ──────────────────────────────────────────────────────
 def load_coco_annotations(coco_json_path):
     """
     Loads COCO JSON and returns:
@@ -32,7 +33,6 @@ def load_coco_annotations(coco_json_path):
 
     categories = {cat["id"]: cat["name"] for cat in coco["categories"]}
 
-    # Map original name (e.g. "2a.png") → image info
     images = {}
     for img in coco["images"]:
         original_name = img["extra"]["name"]          # "2a.png"
@@ -44,7 +44,6 @@ def load_coco_annotations(coco_json_path):
             "roboflow_filename": img["file_name"]
         }
 
-    # Map image_id → list of annotations
     annotations = {}
     for ann in coco["annotations"]:
         iid = ann["image_id"]
@@ -59,7 +58,6 @@ def load_coco_annotations(coco_json_path):
     return images, annotations, categories
 
 
-# ── Match your dev set image to its COCO annotations ──────────────────────────
 def get_gt_boxes_for_image(image_filename, coco_images, coco_annotations):
     fname_no_ext = os.path.splitext(image_filename)[0]
 
@@ -78,7 +76,6 @@ def get_gt_boxes_for_image(image_filename, coco_images, coco_annotations):
     
     anns = coco_annotations.get(img_id, [])
     
-    # Cast all bbox values to float here, once, for everything downstream
     return [
         {
             "bbox":          [float(v) for v in ann["bbox"]],
@@ -88,7 +85,6 @@ def get_gt_boxes_for_image(image_filename, coco_images, coco_annotations):
         for ann in anns
     ]
 
-# ── IoU ────────────────────────────────────────────────────────────────────────
 def compute_iou(boxA, boxB):
     boxA = [float(v) for v in boxA]
     boxB = [float(v) for v in boxB]
@@ -115,7 +111,6 @@ def evaluate_image(image_path, gt_boxes_info, debug_dir, iou_threshold=0.3):
         raise ValueError(f"Failed to load image: {image_path}")
     name  = os.path.splitext(os.path.basename(image_path))[0]
 
-    # Filter out Dots — we don't care about them
     gt_boxes_info = [a for a in gt_boxes_info if a["category_name"] in BALL_CATEGORIES]
     
     result = process_image(image_path, debug_dir,
@@ -134,7 +129,6 @@ def evaluate_image(image_path, gt_boxes_info, debug_dir, iou_threshold=0.3):
     pred_boxes = [[b["x"], b["y"], b["w"], b["h"]] for b in result["balls"]]
     gt_boxes   = [ann["bbox"] for ann in gt_boxes_info]
 
-    # Match predictions → ground truth
     matched_gt   = set()
     matched_pred = set()
 
@@ -159,7 +153,6 @@ def evaluate_image(image_path, gt_boxes_info, debug_dir, iou_threshold=0.3):
     f1        = (2 * precision * recall / (precision + recall)
                  if (precision + recall) > 0 else 0)
 
-    # ── Per category breakdown (which ball TYPES are being missed) ─────────────
     per_cat_gt      = {}
     per_cat_matched = {}
     for gi, ann in enumerate(gt_boxes_info):
@@ -167,7 +160,6 @@ def evaluate_image(image_path, gt_boxes_info, debug_dir, iou_threshold=0.3):
         per_cat_gt[cat]      = per_cat_gt.get(cat, 0) + 1
         per_cat_matched[cat] = per_cat_matched.get(cat, 0) + (1 if gi in matched_gt else 0)
 
-    # ── Debug image ────────────────────────────────────────────────────────────
     debug_img = image.copy()
 
     for gi, ann in enumerate(gt_boxes_info):
@@ -188,7 +180,6 @@ def evaluate_image(image_path, gt_boxes_info, debug_dir, iou_threshold=0.3):
         cv2.putText(debug_img, label, (pred[0], pred[1]-4),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.4, color, 1)
 
-    # Overlay summary stats on image
     summary_lines = [
         f"GT balls: {len(gt_boxes)}",
         f"Detected: {len(pred_boxes)}",
@@ -224,7 +215,6 @@ def evaluate_dataset(images_dir, coco_json_path, debug_dir, iou_threshold=0.3):
     total_tp = total_fp = total_fn = 0
     total_gt = 0
 
-    # Aggregate per category across all images
     all_cat_gt      = {}
     all_cat_matched = {}
 
@@ -257,7 +247,6 @@ def evaluate_dataset(images_dir, coco_json_path, debug_dir, iou_threshold=0.3):
               f"{found_pct:>6.0f}% {r['fn']:>7} {r['fp']:>6}")
         print("─" * 80)
 
-    # ── Overall summary ────────────────────────────────────────────────────────
     precision   = total_tp / (total_tp + total_fp) if (total_tp + total_fp) > 0 else 0
     recall      = total_tp / (total_tp + total_fn) if (total_tp + total_fn) > 0 else 0
     f1          = (2 * precision * recall / (precision + recall)
@@ -275,7 +264,6 @@ def evaluate_dataset(images_dir, coco_json_path, debug_dir, iou_threshold=0.3):
     print(f"  Recall             : {recall:.3f}")
     print(f"  F1 Score           : {f1:.3f}")
 
-    # ── Per ball type breakdown ────────────────────────────────────────────────
     print(f"\n  {'Ball Type':<12} {'GT':>6} {'Found':>6} {'Found%':>8} {'Missed':>8}")
     print(f"  {'─'*44}")
     for cat in sorted(all_cat_gt.keys()):
@@ -289,7 +277,6 @@ def evaluate_dataset(images_dir, coco_json_path, debug_dir, iou_threshold=0.3):
     return {"precision": precision, "recall": recall, "f1": f1}
 
 
-# ── Run ────────────────────────────────────────────────────────────────────────
 if __name__ == "__main__":
     evaluate_dataset(
         images_dir    = "new",
