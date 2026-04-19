@@ -1,5 +1,11 @@
 """
-test_detect_table.py
+Table/carpet quadrilateral detector used by the main pipeline.
+
+This module estimates the visible playing surface from color and geometric
+cues, returns the quadrilaterals consumed by task1.py, and can also generate
+debug views when executed directly.
+
+Original interactive tester notes:
 ────────────────────
 Standalone tester for the detect_table + detect_table_edges pipeline.
 Features a live trackbar panel so every parameter can be tuned in real time.
@@ -30,11 +36,10 @@ import os
 import glob
 import cv2
 import numpy as np
-from table import estimate_table_quad_by_view, order_points
+from experiments.modular_pipeline.table import estimate_table_quad_by_view, order_points
 import math
-from split_images_by_view import build_felt_mask, classify_image_view
+from experiments.modular_pipeline.split_images_by_view import build_felt_mask, classify_image_view
 
-# ── tuneable defaults ──────────────────────────────────────────────────────────
 DEFAULTS = dict(
     border_expand  = 30,
     min_scan_scale = 15,   # × 0.01 → 0.30
@@ -51,39 +56,27 @@ WINDOW      = "detect_table_tester"
 CTRL_WINDOW = "controls"
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-# RANSAC line fitter
-# ══════════════════════════════════════════════════════════════════════════════
 def fit_line_with_fallback(transition_pts, carpet_p1, carpet_p2, inlier_thresh=8.0, parallel_min_ratio=0.7):
     pts = np.array(transition_pts, dtype=np.float64)
     n = len(pts)
     if n < 2:
         return None, None
 
-    # --- PHASE 1: FIND POINTS ALIGNED WITH CARPET ---
     carpet_dir = carpet_p2 - carpet_p1
     carpet_len = np.linalg.norm(carpet_dir)
     
     if carpet_len > 1e-6:
-        # 1. Normalize the 'guide' direction from the carpet
         d_guide = carpet_dir / carpet_len
         normal_guide = np.array([-d_guide[1], d_guide[0]])
         
-        # 2. Calculate offsets to find the 'consensus' rail position
         offsets = pts @ normal_guide
         best_offset = np.median(offsets)
         
-        # 3. Create a mask for points that follow the carpet's general flow
         dists = np.abs(offsets - best_offset)
         mask_parallel = dists < inlier_thresh
         inlier_pts = pts[mask_parallel]
         
-        # 4. Evaluate if we have enough points to trust this 'rail'
-        #print(f"Parallel inliers: {len(inlier_pts)} / {n}  (ratio: {len(inlier_pts)/n:.2f})")
         if len(inlier_pts) / n >= parallel_min_ratio:
-            # --- THE KEY CHANGE ---
-            # We don't return d_guide. We calculate a new direction 
-            # based ONLY on the points that survived the parallel filter.
             vx, vy, x0, y0 = cv2.fitLine(inlier_pts.astype(np.float32), cv2.DIST_L2, 0, 0.01, 0.01)
             
             refined_anchor = np.array([x0[0], y0[0]])
@@ -91,9 +84,6 @@ def fit_line_with_fallback(transition_pts, carpet_p1, carpet_p2, inlier_thresh=8
             
             return (refined_anchor, refined_dir), inlier_pts
 
-    # --- PHASE 2: FALLBACK ---
-    # If the points don't cluster parallel to the carpet at all, 
-    # run your original RANSAC to look for ANY line.
     return fit_line_from_hits_ransac(transition_pts, inlier_thresh=inlier_thresh)
 
 
@@ -112,7 +102,6 @@ def fit_line_ransac(points, normal, carpet_mid,
 
     offsets = np.array([np.dot(p - carpet_mid, normal) for p in points])
 
-    # Only consider candidates beyond min_scan_px
     valid_mask    = offsets >= min_scan_px
     valid_offsets = offsets[valid_mask]
 
@@ -132,7 +121,6 @@ def fit_line_ransac(points, normal, carpet_mid,
     if best_offset is None:
         return None
 
-    # Refine: mean of all inliers around the winner
     inlier_mask = np.abs(offsets - best_offset) <= inlier_thresh_px
     best_offset = float(np.mean(offsets[inlier_mask]))
 
@@ -142,9 +130,6 @@ def fit_line_ransac(points, normal, carpet_mid,
     return best_offset
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-# Core detection
-# ══════════════════════════════════════════════════════════════════════════════
 
 def expand_polygon(approx, expand_px):
     pts      = approx.reshape(-1, 2).astype(np.float64)
@@ -183,16 +168,12 @@ def expand_polygon(approx, expand_px):
 
     return np.array(new_pts, dtype=np.int32).reshape(-1, 1, 2)
 
-# ── Physical table constants (standard 9-ft pool table) ───────────────────────
-# All measurements in mm. Adjust if you're shooting a different table size.
 TABLE_REAL = {
     "long":  {"carpet": 2540, "total": 2946},   # playing surface / outer frame
     "short": {"carpet": 1270, "total": 1676},
 }
-# border ratio = (total - carpet) / (2 * total)  →  fraction of total that is ONE border
 BORDER_RATIO_LONG  = (TABLE_REAL["long"]["total"]  - TABLE_REAL["long"]["carpet"])  / (2 * TABLE_REAL["long"]["total"])
 BORDER_RATIO_SHORT = (TABLE_REAL["short"]["total"] - TABLE_REAL["short"]["carpet"]) / (2 * TABLE_REAL["short"]["total"])
-# ≈ 0.139 and ≈ 0.245 respectively
 
 def estimate_border_px_per_edge(shape, approx_carpet):
     return [
@@ -234,7 +215,6 @@ def fit_line_from_hits_ransac(transition_pts, n_iter=500, inlier_thresh=4.0):
     if best_count < 2:
         return None, None
         
-    # Return both the line and the points used to make it
     return best_line, pts[best_mask]
 
 def detect_table_edges(image, approx_carpet,
@@ -253,7 +233,6 @@ def detect_table_edges(image, approx_carpet,
 
     border_px_per_edge = estimate_border_px_per_edge(image.shape[:2], approx_carpet)
     
-    #print("Estimated border pixels per edge:", border_px_per_edge)
     def outward_normal(p1, p2):
         edge     = p2 - p1
         length   = np.linalg.norm(edge)
@@ -310,8 +289,6 @@ def detect_table_edges(image, approx_carpet,
 
             inner_pt = sample + normal * predicted
 
-            #cv2.circle(image, tuple(sample.astype(int)), 2, (255, 0, 0), -1)      # blue = carpet edge
-            #cv2.circle(image, tuple(inner_pt.astype(int)), 2, (0, 0, 255), -1)   # red = predicted border
             for step in range(1, edge_max_scan + 1):
                 probe  = sample + normal * step
                 px, py = int(round(probe[0])), int(round(probe[1]))
@@ -326,19 +303,13 @@ def detect_table_edges(image, approx_carpet,
 
         debug_rays.append(edge_rays)
         
-        # ── Key change: free RANSAC line through hit points, no parallelism ──
-        # Inside detect_table_edges loop:
-        # Avoid leaking fitted lines between edges and keep this detector
-        # side-effect free for downstream ball segmentation.
         line = None
         if len(transition_pts) >= 2:
-            # We pass p1 and p2 (the current carpet corners) to define the parallel direction
             line, inliers = fit_line_with_fallback(
                 transition_pts, 
                 carpet_p1=p1, 
                 carpet_p2=p2, 
                 inlier_thresh=inlier_thresh_px,
-                #parallel_min_ratio=0.7 # Requires 70% of hits to align to carpet orientation
             )
             
         fitted_lines.append(line)
@@ -365,11 +336,9 @@ def find_table_contour(contours, image_shape):
     for c in contours:
         area = cv2.contourArea(c)
         
-        # Table should be a significant portion of the image
         if area < image_area * 0.1 or area > image_area * 0.85:
             continue
 
-        # Convexity check — table should be roughly convex
         hull = cv2.convexHull(c)
         hull_area = cv2.contourArea(hull)
         if hull_area == 0:
@@ -378,7 +347,6 @@ def find_table_contour(contours, image_shape):
         if solidity < 0.7:  # noisy/irregular contours will fail this
             continue
 
-        # Should be roughly centered in the image
         M = cv2.moments(c)
         if M["m00"] == 0:
             continue
@@ -392,13 +360,10 @@ def find_table_contour(contours, image_shape):
     if not candidates:
         return None
 
-    # Largest passing candidate is the table
     candidates.sort(key=lambda x: x[0], reverse=True)
     return candidates[0][1]
 
 def contour_to_quad(contour):
-    # Get the convex hull and ONLY use these points for grouping and fitting.
-    # This acts like a rubber band, completely ignoring the inward dips of the pockets.
     hull = cv2.convexHull(contour)
     hull_pts = hull.reshape(-1, 2).astype(np.float32)
 
@@ -411,7 +376,6 @@ def contour_to_quad(contour):
         rect = cv2.minAreaRect(hull)
         guide = cv2.boxPoints(rect)
 
-    # Group ONLY the outer hull points to their closest guide segment
     sides = [[], [], [], []]
     for p in hull_pts:
         min_dist = float('inf')
@@ -439,7 +403,6 @@ def contour_to_quad(contour):
 
     lines = []
     for s in sides:
-        # Standard L2 distance is fine now because the hull naturally excludes inner outliers
         if len(s) >= 2: 
             vx, vy, x0, y0 = cv2.fitLine(np.array(s), cv2.DIST_L2, 0, 0.01, 0.01)
             lines.append((np.array([x0[0], y0[0]]), np.array([vx[0], vy[0]])))
@@ -447,7 +410,6 @@ def contour_to_quad(contour):
     if len(lines) != 4:
         return np.int32(guide).reshape(-1, 1, 2)
 
-    # Intersect the 4 clean boundary lines to get sharp corners
     corners = []
     for i in range(4):
         p1, d1 = lines[i]
@@ -473,23 +435,15 @@ def detect_table(image, params):
     upper_blue = np.array([125, 255, 255])
     mask       = cv2.inRange(hsv, lower_blue, upper_blue)
 
-    # ── Step 1: aggressive close to seal the border bleed ─────────────────────
-    # Large kernel fills the gaps where bright scoreboard/banner pixels
-    # bleed into the felt mask at the corners
     kernel_close = np.ones((15, 15), np.uint8)
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel_close)
 
-    # Standard open to remove noise outside the table
     kernel_open = np.ones((5, 5), np.uint8)
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel_open)
     preflood_mask = mask.copy()
 
-    # ── Step 2: flood-fill from image border to kill background blobs ─────────
-    # Any white region touching the image border is background, not felt.
-    # Flood-fill it to black before finding contours.
     h, w   = mask.shape[:2]
     flood  = mask.copy()
-    # Create a border seed mask (1px frame around the image)
     border_mask = np.zeros((h + 2, w + 2), np.uint8)
     for x in range(w):
         if flood[0, x] == 255:
@@ -503,7 +457,6 @@ def detect_table(image, params):
             cv2.floodFill(flood, border_mask, (w-1, y), 0)
     mask = flood
 
-    # ── Step 3: another open pass after flood-fill to clean up stragglers ─────
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel_open)
 
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -540,10 +493,6 @@ def detect_table(image, params):
         max_scan_scale   = params['max_scan_scale'] / 100.0,
     )
 
-    # Ajuste final por tipo de vista. O scan por cor encontra bem o pano e
-    # muitas bordas, mas a parte preta da mesa confunde-se com fundo/sombras.
-    # O modelo geometrico usa o pano como ancora e expande de forma diferente
-    # para top_down, front e side.
     approx_expanded = estimate_table_quad_by_view(
         image,
         quad_ordered,
@@ -559,9 +508,6 @@ def detect_table(image, params):
 
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-# View builders
-# ══════════════════════════════════════════════════════════════════════════════
 
 VIEW_NAMES = ["RESULT", "MASK", "EDGES", "SCAN DEBUG"]
 
@@ -588,20 +534,17 @@ def build_views(image, params):
             f"inlier={params['inlier_thresh']}  "
             f"min_off={params['min_offset']}")
 
-    # ── RESULT ─────────────────────────────────────────────────────────────────
     result = image.copy()
     draw_quads(result)
     put_text(result, "VIEW: RESULT  |  Blue=table quad   Yellow=carpet quad", (10, 22))
     put_text(result, status, (10, 44), scale=0.42, color=(200, 200, 200))
     put_text(result, "V=view  N/P=img  S=save  Q=quit  |  tune via trackbar window", (10, 64), scale=0.42)
 
-    # ── MASK ───────────────────────────────────────────────────────────────────
     mask_bgr = cv2.cvtColor(mask, cv2.COLOR_GRAY2BGR)
     draw_quads(mask_bgr)
     put_text(mask_bgr, "VIEW: MASK  |  white=felt detected  Blue=table  Yellow=carpet", (10, 22))
     put_text(mask_bgr, status, (10, 44), scale=0.42, color=(200, 200, 200))
 
-    # ── EDGES ──────────────────────────────────────────────────────────────────
     edges = image.copy()
     if carpet_quad is not None:
         ov = edges.copy()
@@ -615,7 +558,6 @@ def build_views(image, params):
     put_text(edges, "VIEW: EDGES  |  carpet=brown fill  table=blue fill", (10, 22))
     put_text(edges, status, (10, 44), scale=0.42, color=(200, 200, 200))
 
-    # ── SCAN DEBUG ─────────────────────────────────────────────────────────────
     scan_dbg = image.copy()
 
     edge_colors = [(0, 200, 255), (255, 100, 0), (0, 255, 100), (200, 0, 255)]
@@ -638,9 +580,6 @@ def build_views(image, params):
     return result, mask_bgr, edges, scan_dbg
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-# Trackbar helpers
-# ══════════════════════════════════════════════════════════════════════════════
 
 def create_controls():
     cv2.namedWindow(CTRL_WINDOW, cv2.WINDOW_NORMAL)
@@ -663,16 +602,9 @@ def create_controls():
 
 def read_params():
     p = {name: cv2.getTrackbarPos(name, CTRL_WINDOW) for name in DEFAULTS}
-    #p['min_scan_scale'] = max(1,  p['min_scan_scale'])
-    #p['max_scan_scale'] = max(p['min_scan_scale'] + 10, p['max_scan_scale'])
-    #p['n_samples']      = max(2,  p['n_samples'])
-    #p['canny_high']     = max(p['canny_low'] + 1, p['canny_high'])
     return p
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-# Image collection
-# ══════════════════════════════════════════════════════════════════════════════
 
 def collect_images(args):
     exts = ("*.jpg", "*.jpeg", "*.png", "*.bmp", "*.webp")
@@ -689,9 +621,6 @@ def collect_images(args):
     return [a for a in args if os.path.isfile(a)]
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-# Main loop
-# ══════════════════════════════════════════════════════════════════════════════
 
 def main():
     image_paths = collect_images(sys.argv[1:])
@@ -716,7 +645,6 @@ def main():
     while True:
         params = read_params()
 
-        # Rebuild whenever params change (trackbar moved) or image changed
         if params != last_params:
             views       = build_views(image, params)
             last_params = params.copy()

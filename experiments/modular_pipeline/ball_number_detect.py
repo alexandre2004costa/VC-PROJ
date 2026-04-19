@@ -1,3 +1,10 @@
+"""Final ball-number detection entrypoint.
+
+Runs the geometric detector from ``task1.process_image`` and adds ROI feature
+extraction, cue/black guards, solid-vs-striped scoring, hue matching, and final
+number-consistency assignment.
+"""
+
 import argparse
 import json
 import math
@@ -299,11 +306,9 @@ def summarize_masked_region(hsv, mask):
     sat = pixels_hsv[:, 1]
     val = pixels_hsv[:, 2]
     
-    # Filtramos para apanhar apenas os píxeis "coloridos" (ignorando reflexos brancos/pretos)
     colored = (sat > 85) & (val > 45)
     colored_hues = hue[colored]
     
-    # --- NOVO: Extração do Histograma Real da Cor ---
     hist = None
     if colored.sum() > 0:
         hist = np.zeros((180, 1), dtype=np.float32)
@@ -326,7 +331,6 @@ def summarize_masked_region(hsv, mask):
 
 
 def pick_representative_hue_and_hist(region_data):
-    # Procura a região (anel ou centro) que tem mais píxeis coloridos com informação válida
     best_fallback = None
     for prefix in ("r30_48", "r22_42", "c42", "c30", "c22"):
         region = region_data.get(prefix)
@@ -368,7 +372,6 @@ def summarize_ball_roi(roi):
     core_pixels_bgr = roi[masks["c30"]].astype(np.float32)
     median_bgr = np.median(core_pixels_bgr, axis=0)
     
-    # Extraímos a mediana antiga e o novo Histograma
     median_h, hue_hist, hist_v = pick_representative_hue_and_hist(region_data)
 
     summary = {
@@ -379,8 +382,8 @@ def summarize_ball_roi(roi):
         "median_s": core_region["meds"],
         "median_v": core_region["medv"],
         "median_h": median_h,
-        "hue_hist": hue_hist, # <- Passado para o classificador
-        "hist_v": hist_v,     # <- Passado para o classificador
+        "hue_hist": hue_hist, # Passed to the classifier
+        "hist_v": hist_v,     # Passed to the classifier
         "channel_range": float(median_bgr.max() - median_bgr.min()),
         "median_bgr": median_bgr,
     }
@@ -394,7 +397,6 @@ def summarize_ball_roi(roi):
     return summary
 
 
-# --- CLASSIFICADORES BASEADOS EM HISTOGRAMA ---
 
 def create_ideal_hist(target_hue):
     """Cria uma distribuição Gaussiana ideal para uma dada cor de referência."""
@@ -447,7 +449,6 @@ def load_color_prototypes(prototypes_path=DEFAULT_COLOR_PROTOTYPES_JSON):
     return prototypes
 
 
-# Fallbacks gaussianos usados apenas se ainda não existirem protótipos reais no JSON.
 IDEAL_HISTS = {color: create_ideal_hist(hue) for color, hue in CANONICAL_HUES.items()}
 IDEAL_HISTS["red"] = create_ideal_hist(0.0)
 IDEAL_HISTS["maroon"] = create_ideal_hist(170.0)
@@ -492,8 +493,6 @@ def score_ball_color_candidates(features):
 
             score = HIST_CORREL_WEIGHT * corr_score + HIST_INTERSECT_WEIGHT * inter_score
 
-        # O vermelho e o bordô (maroon) são parecidos no Matiz, diferenciamos pela Luminosidade (Value).
-        # Usamos o split otimizado em vez de limiares fixos.
         if color == "red":
             score *= clamp01(0.60 + 0.40 * clamp01((value - RED_MAROON_VALUE_SPLIT) / 60.0))
         elif color == "maroon":
@@ -513,7 +512,6 @@ def classify_ball_color(features):
     
     return best_color, min(1.0, float(confidence))
 
-# Atenção: Deixa as funções "classify_ball_family" e "classify_solid_striped" exatamente como já as tens no código original!
 
 def classify_ball_family(features):
     if features is None:

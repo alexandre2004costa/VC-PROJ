@@ -1,12 +1,14 @@
+"""Diagnostic script for saving crops of detection/classification errors."""
+
 import argparse
 import csv
 import os
 
 import cv2
 
-from ball_number_detect import detect_ball_numbers, collect_images
-from ball_number_eval import match_predictions
-from evaluation import (
+from task1 import detect_ball_numbers, collect_images
+from experiments.evaluation_wrappers.ball_number_eval import match_predictions
+from experiments.evaluation_wrappers.evaluation import (
     BALL_CATEGORIES,
     compute_iou,
     get_gt_boxes_for_image,

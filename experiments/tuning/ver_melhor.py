@@ -1,6 +1,7 @@
+"""Print the best Optuna study result for the legacy detector search."""
+
 import optuna
 
-# Ligar à base de dados
 study = optuna.load_study(study_name="pool_ball_detection", storage="sqlite:///tuning.db")
 
 print(f"Melhor F1-Score: {study.best_value:.4f}")
