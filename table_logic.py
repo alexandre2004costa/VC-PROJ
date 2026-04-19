@@ -265,110 +265,43 @@ DEFAULTS = {
     "contour_poly_epsilon_pct": 2.5,
 
     # Table quad parameters.
-    "border_expand": 30,
-    "min_scan_scale": 15,   # x 0.01 -> 0.15
-    "max_scan_scale": 150,  # x 0.01 -> 1.50
+    "border_expand": 122,
+    "min_scan_scale": 20,   # x 0.01 -> 0.20
+    "max_scan_scale": 84,   # x 0.01 -> 0.84
     "n_samples": 200,
-    "inlier_thresh": 2,
+    "inlier_thresh": 10.37,
 
     # Table quad border-ratio parameters.
     **ratio_defaults_from_presets(),
-    "front_depth_gain": 0,
-    "front_lateral_gain": 0,
-    "front_vertical_gain": 0,
-    "front_skew_gain": 0,
-    "side_depth_gain": 0,
-    "side_lateral_gain": 0,
-    "side_vertical_gain": 0,
-    "side_skew_gain": 0,
+    "front_top_start": 49,
+    "front_top_end": 54,
+    "front_right_start": 90,
+    "front_right_end": 134,
+    "front_bottom_start": 167,
+    "front_bottom_end": 84,
+    "front_left_start": 203,
+    "front_left_end": 167,
+    "side_top_start": 64,
+    "side_top_end": 22,
+    "side_right_start": 110,
+    "side_right_end": 222,
+    "side_bottom_start": 206,
+    "side_bottom_end": 275,
+    "side_left_start": 237,
+    "side_left_end": 9,
+    "front_depth_gain": -115,
+    "front_lateral_gain": 30,
+    "front_vertical_gain": -22,
+    "front_skew_gain": 81,
+    "side_depth_gain": -29,
+    "side_lateral_gain": -120,
+    "side_vertical_gain": 93,
+    "side_skew_gain": 2,
 }
 
-DEFAULTS.update({
-    "border_expand": 122,
-    "max_scan_scale": 84,
-    "min_scan_scale": 20,
-    "inlier_thresh": 10.37,
-
-    "front_bottom_end": 121,#109
-    "front_bottom_start": 100,#106
-    "front_depth_gain": 53,
-    "front_lateral_gain": 59,
-    "front_left_end": 121,#156
-    "front_left_start": 157,
-    "front_right_end": 148,#99
-    "front_right_start": 123,#99
-    "front_skew_gain": 3,
-    "front_top_end": 19,#15
-    "front_top_start": 20,#12
-    "front_vertical_gain": -15,
-
-    "side_bottom_end": 261,
-    "side_bottom_start": 179,
-    "side_depth_gain": -112,
-    "side_lateral_gain": -73,
-    "side_left_end": 18,
-    "side_left_start": 182,
-    "side_right_end": 175,
-    "side_right_start": 92,
-    "side_skew_gain": -2,
-    "side_top_end": 52,
-    "side_top_start": 43,
-    "side_vertical_gain": 107,
-})
-
-DEFAULTS.update({
-    "front_bottom_end": 201,
-    "front_bottom_start": 91,
-    "front_depth_gain": -110.99999999999999,
-    "front_lateral_gain": 40.000000000000013,
-    "front_left_end": 162,
-    "front_left_start": 204,
-    "front_right_end": 149,
-    "front_right_start": 101,
-    "front_skew_gain": -14.99999999999999,
-    "front_top_end": 50,
-    "front_top_start": 35,
-    "front_vertical_gain": -71
-})
-
-BASE_TABLE_PARAMS = {
-    "border_expand": 30,
-    "min_scan_scale": 15,
-    "max_scan_scale": 150,
-    "n_samples": 40,
-    "inlier_thresh": 2,
-}
-
-TABLE_PARAMS_BY_VIEW = {
-    "front": {},
-    "side": {
-        "border_expand": 42,
-        "min_scan_scale": 8,
-        "max_scan_scale": 220,
-        "n_samples": 80,
-        "inlier_thresh": 4,
-    },
-    "top_down": {
-        "border_expand": 24,
-        "min_scan_scale": 5,
-        "max_scan_scale": 120,
-        "n_samples": 70,
-        "inlier_thresh": 2,
-    },
-}
-
-
-def normalize_detect_table_params(params=None):
-    normalized = DEFAULTS.copy()
-    normalized.update(BASE_TABLE_PARAMS)
-    if params:
-        normalized.update(params)
-    return normalized
-
-
+#Params = [front_bottom_end: 0.8400000000000001, front_bottom_start: 1.6700000000000002, front_depth_gain: -1.05, front_lateral_gain: 0.30000000000000004, front_left_end: 1.67, front_left_start: 2.03, front_right_end: 1.34, front_right_start: 0.9, front_skew_gain: -0.35, front_top_end: 0.54, front_top_start: 0.42, front_vertical_gain: -0.21999999999999997]
 def table_params_for_view(view, overrides=None):
-    params = normalize_detect_table_params()
-    params.update(TABLE_PARAMS_BY_VIEW.get(view, {}))
+    params = DEFAULTS.copy()
     if view is not None:
         params["view"] = view
     if overrides:
@@ -1209,7 +1142,7 @@ def contour_to_quad(contour, params=None):
 
 
 def detect_carpet_quad(image, params=None):
-    params = normalize_detect_table_params(params)
+    params = DEFAULTS.copy() if params is None else params
     hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
 
     lower_blue = np.array([
@@ -1285,7 +1218,7 @@ def detect_carpet_quad(image, params=None):
     return quad_ordered, mask
 
 def detect_table(image, params=None):
-    params = normalize_detect_table_params(params)
+    params = DEFAULTS.copy() if params is None else params
     view = resolve_view(image, params)
     quad_ordered, mask = detect_carpet_quad(image, params)
     if quad_ordered is None:
@@ -1335,6 +1268,8 @@ def detect_table(image, params=None):
             weak_scan_edge = any(edge.get("fit_mode") == "none" for edge in debug_rays)
             if not weak_scan_edge:
                 final_quad = scan_quad
+            else:
+                print("Side view with weak scan edges, falling back to model quad")
 
     return final_quad, quad_ordered, mask, debug_rays
 
