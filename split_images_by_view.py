@@ -148,11 +148,21 @@ def classify_view(features):
 
     # Vista de cima: o felt aparece como um retângulo compacto, quase sem
     # diagonais fortes. Por isso exigimos extent alto e muitas linhas horizontais.
-    if (
+    is_top_down_strong = (
         features["extent"] >= 0.85
         and features["horizontal_lines"] >= 0.70
         and features["diagonal_lines"] <= 0.15
-    ):
+    )
+    # Algumas top-down mais apertadas ficam ligeiramente abaixo do limiar de
+    # linhas horizontais, mas continuam muito compactas e retangulares.
+    is_top_down_compact = (
+        features["extent"] >= 0.93
+        and 1.75 <= features["aspect_ratio"] <= 2.25
+        and features["horizontal_lines"] >= 0.65
+        and features["diagonal_lines"] <= 0.08
+        and features["approx_points"] <= 6
+    )
+    if is_top_down_strong or is_top_down_compact:
         return "top_down"
 
     # Vista lateral: a mesa costuma parecer mais comprida/estreita, mais baixa
@@ -164,7 +174,7 @@ def classify_view(features):
     )
     is_side_by_position = (
         features["area_ratio"] < 0.39
-        and features["extent"] < 0.60
+        and features["extent"] < 0.70
         and features["center_y"] > 0.52
     )
     is_side_by_diagonals = (
@@ -172,8 +182,14 @@ def classify_view(features):
         and features["top"] > 0.18
         and features["diagonal_lines"] > 0.70
     )
+    is_side_by_low_crop = (
+        features["area_ratio"] < 0.20
+        and features["center_y"] > 0.70
+        and features["bottom"] > 0.88
+        and features["extent"] < 0.72
+    )
 
-    if is_side_by_shape or is_side_by_position or is_side_by_diagonals:
+    if is_side_by_shape or is_side_by_position or is_side_by_diagonals or is_side_by_low_crop:
         return "side"
 
     # Se não for claramente top-down nem side, fica como front/broadcast:
@@ -245,7 +261,7 @@ def main():
     parser.add_argument(
         "input_dir",
         nargs="?",
-        default="development_set",
+        default="original",
         help="Folder containing the images to split.",
     )
     parser.add_argument(

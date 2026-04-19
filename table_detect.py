@@ -39,6 +39,7 @@ RATIO_TRACKBAR_SCALE = 100
 RATIO_TRACKBAR_MAX   = 400
 EDGE_NAMES = ("top", "right", "bottom", "left")
 EDITABLE_RATIO_VIEWS = ("front", "side")
+GAIN_PARAM_SUFFIXES = ("depth_gain", "lateral_gain", "vertical_gain", "skew_gain")
 LINE_SUPPORT_MIN_RATIO = 0.20
 LINE_SUPPORT_MIN_COUNT = 3
 RAY_OVERRIDE_MIN_EXTRA_RATIO = 0.10
@@ -125,7 +126,7 @@ DEFAULTS = {
     "border_expand": 30,
     "min_scan_scale": 15,   # x 0.01 -> 0.15
     "max_scan_scale": 150,  # x 0.01 -> 1.50
-    "n_samples": 20,
+    "n_samples": 200,
     "inlier_thresh": 2,
 
     # Table quad border-ratio parameters.
@@ -141,37 +142,48 @@ DEFAULTS = {
 }
 
 DEFAULTS.update({
-    "border_expand": 111,
-    "max_scan_scale": 98,
-    "min_scan_scale": 15,
-    "inlier_thresh": 3.9,
+    "border_expand": 122,
+    "max_scan_scale": 84,
+    "min_scan_scale": 20,
+    "inlier_thresh": 10.37,
 
-    "front_bottom_end": 66,
-    "front_bottom_start": 37,
-    "front_depth_gain": -11,
-    "front_lateral_gain": -47,
-    "front_left_end": 41,
-    "front_left_start": 187,
-    "front_right_end": 196,
-    "front_right_start": 176,
-    "front_skew_gain": 97,
-    "front_top_end": 10,
-    "front_top_start": 5,
-    "front_vertical_gain": 10,
+    "front_bottom_end": 109,
+    "front_bottom_start": 106,
+    "front_depth_gain": 53,
+    "front_lateral_gain": 59,
+    "front_left_end": 156,
+    "front_left_start": 157,
+    "front_right_end": 99,
+    "front_right_start": 99,
+    "front_skew_gain": 3,
+    "front_top_end": 15,
+    "front_top_start": 12,
+    "front_vertical_gain": -15,
 
-    "side_bottom_end": 161,
-    "side_bottom_start": 265,
-    "side_depth_gain": -13,
-    "side_lateral_gain": 17,
-    "side_left_end": 94,
-    "side_left_start": 80,
-    "side_right_end": 136,
-    "side_right_start": 109,
-    "side_skew_gain": 5,
-    "side_top_end": 23,
-    "side_top_start": 14,
-    "side_vertical_gain": -70,
+    "side_bottom_end": 261,
+    "side_bottom_start": 179,
+    "side_depth_gain": -112,
+    "side_lateral_gain": -73,
+    "side_left_end": 18,
+    "side_left_start": 182,
+    "side_right_end": 175,
+    "side_right_start": 92,
+    "side_skew_gain": -2,
+    "side_top_end": 52,
+    "side_top_start": 43,
+    "side_vertical_gain": 107,
 })
+
+
+def format_param_for_display(key, value):
+    if key in ("min_scan_scale", "max_scan_scale"):
+        return f"{float(value) / 100.0:.2f}"
+    if key.startswith(("front_", "side_")):
+        return f"{float(value) / RATIO_TRACKBAR_SCALE:.2f}"
+    if key == "inlier_thresh":
+        return f"{float(value):.2f}"
+    return str(value)
+
 
 #  0.83783 Params = [border_expand: 105, max_scan_scale: 1.06, min_scan_scale: 0.13, inlier_thresh: 3.86, front_bottom_end: 0.51, front_bottom_start: 0.35, front_depth_gain: -0.3799999999999999, front_lateral_gain: -0.42999999999999994, front_left_end: 0.66, front_left_start: 1.82, front_right_end: 1.85, front_right_start: 1.83, front_skew_gain: 1.0000000000000002, front_top_end: 0.32, front_top_start: 0.05, front_vertical_gain: 0.28, side_bottom_end: 1.49, side_bottom_start: 1.5, side_depth_gain: -0.18999999999999995, side_lateral_gain: 0.15000000000000013, side_left_end: 0.9900000000000001, side_left_start: 0.78, side_right_end: 1.34, side_right_start: 1.1500000000000001, side_skew_gain: 0.020000000000000018, side_top_end: 0.24, side_top_start: 0.14, side_vertical_gain: -0.8499999999999999]
 # 873 Params = [border_expand: 69, max_scan_scale: 1.17, min_scan_scale: 0.16, inlier_thresh: 8.86, front_bottom_end: 0.6000000000000001, front_bottom_start: 0.49, front_depth_gain: 0.24, front_lateral_gain: 0.33000000000000007, front_left_end: 0.52, front_left_start: 1.2400000000000002, front_right_end: 2.9699999999999998, front_right_start: 2.18, front_skew_gain: 0.13000000000000012, front_top_end: 0.11, front_top_start: 0.13, front_vertical_gain: 0.30000000000000004, side_bottom_end: 0.9199999999999999, side_bottom_start: 3.7300000000000004, side_depth_gain: -0.3999999999999999, side_lateral_gain: -0.3699999999999999, side_left_end: 0.5, side_left_start: 1.7000000000000002, side_right_end: 1.98, side_right_start: 0.47, side_skew_gain: 0.020000000000000018, side_top_end: 0.43, side_top_start: 0.21000000000000002, side_vertical_gain: 0.52]
@@ -1267,7 +1279,7 @@ def build_views(image, params, image_path=None, eval_context=None):
             cv2.circle(result, (px, py), 2, (255, 255, 255), -1)
     put_text(result, "VIEW: RESULT  |  Magenta=dots  White=dots quad  Green=truth table  Blue=pred table  Yellow=carpet quad", (10, 22))
     put_text(result, status, (10, 44), scale=0.42, color=(200, 200, 200))
-    put_text(result, "V=view  N/P=img  S=save  Q=quit  |  using current fixed params", (10, 64), scale=0.42)
+    put_text(result, "V=view  N/P=img  S=save  Q=quit  |  table params are live in the controls window", (10, 64), scale=0.42)
 
     # ── MASK ───────────────────────────────────────────────────────────────────
     mask_bgr = cv2.cvtColor(mask, cv2.COLOR_GRAY2BGR)
@@ -1349,70 +1361,77 @@ def build_views(image, params, image_path=None, eval_context=None):
 
 
 def print_active_params(params):
-    print("Using fixed params:")
+    print("Active params:")
     for key in sorted(params):
-        print(f"  {key}: {params[key]}")
+        print(f"  {key}: {format_param_for_display(key, params[key])}")
 
 
 # ══════════════════════════════════════════════════════════════════════════════
 # Trackbar helpers
 # ══════════════════════════════════════════════════════════════════════════════
 
-TRACKBAR_SPECS = [
-    ("border_expand", DEFAULTS["border_expand"], 150),
-    ("min_scan_scale", DEFAULTS["min_scan_scale"], 100),
-    ("max_scan_scale", DEFAULTS["max_scan_scale"], 300),
-    ("n_samples", DEFAULTS["n_samples"], 1000),
-    ("inlier_thresh", DEFAULTS["inlier_thresh"], 30),
-    ("felt_lower_h", DEFAULTS["felt_lower_h"], 179),
-    ("felt_lower_s", DEFAULTS["felt_lower_s"], 255),
-    ("felt_lower_v", DEFAULTS["felt_lower_v"], 255),
-    ("felt_upper_h", DEFAULTS["felt_upper_h"], 179),
-    ("felt_upper_s", DEFAULTS["felt_upper_s"], 255),
-    ("felt_upper_v", DEFAULTS["felt_upper_v"], 255),
-    ("felt_close_kernel", DEFAULTS["felt_close_kernel"], 31),
-    ("felt_open_kernel", DEFAULTS["felt_open_kernel"], 31),
-    ("contour_area_min_pct", DEFAULTS["contour_area_min_pct"], 100),
-    ("contour_area_max_pct", DEFAULTS["contour_area_max_pct"], 100),
-    ("contour_solidity_min", DEFAULTS["contour_solidity_min"], 100),
-    ("contour_center_margin_pct", DEFAULTS["contour_center_margin_pct"], 50),
-    ("contour_poly_epsilon_pct", DEFAULTS["contour_poly_epsilon_pct"], 20),
+CONTROL_SPECS = [
+    {"name": "border_expand", "default": int(round(DEFAULTS["border_expand"])), "max": 200, "offset": 0},
+    {"name": "min_scan_scale", "default": int(round(DEFAULTS["min_scan_scale"])), "max": 300, "offset": 0},
+    {"name": "max_scan_scale", "default": int(round(DEFAULTS["max_scan_scale"])), "max": 300, "offset": 0},
+    {"name": "inlier_thresh", "default": int(round(float(DEFAULTS["inlier_thresh"]) * 100.0)), "max": 2000, "offset": 0},
 ]
+
+for view in EDITABLE_RATIO_VIEWS:
+    for edge_name in EDGE_NAMES:
+        CONTROL_SPECS.append(
+            {
+                "name": ratio_param_key(view, edge_name, "start"),
+                "default": int(round(DEFAULTS[ratio_param_key(view, edge_name, "start")])),
+                "max": RATIO_TRACKBAR_MAX,
+                "offset": 0,
+            }
+        )
+        CONTROL_SPECS.append(
+            {
+                "name": ratio_param_key(view, edge_name, "end"),
+                "default": int(round(DEFAULTS[ratio_param_key(view, edge_name, "end")])),
+                "max": RATIO_TRACKBAR_MAX,
+                "offset": 0,
+            }
+        )
+    for suffix in GAIN_PARAM_SUFFIXES:
+        gain_name = f"{view}_{suffix}"
+        CONTROL_SPECS.append(
+            {
+                "name": gain_name,
+                "default": int(round(DEFAULTS[gain_name] + 200)),
+                "max": 400,
+                "offset": 200,
+            }
+        )
 
 
 def create_controls():
     cv2.namedWindow(CTRL_WINDOW, cv2.WINDOW_NORMAL)
-    cv2.resizeWindow(CTRL_WINDOW, 700, 1000)
+    cv2.resizeWindow(CTRL_WINDOW, 760, 900)
 
-    bars = list(TRACKBAR_SPECS)
-    for view in EDITABLE_RATIO_VIEWS:
-        for edge_name in EDGE_NAMES:
-            bars.append((
-                ratio_param_key(view, edge_name, "start"),
-                DEFAULTS[ratio_param_key(view, edge_name, "start")],
-                RATIO_TRACKBAR_MAX,
-            ))
-            bars.append((
-                ratio_param_key(view, edge_name, "end"),
-                DEFAULTS[ratio_param_key(view, edge_name, "end")],
-                RATIO_TRACKBAR_MAX,
-            ))
-    for name, default, maxval in bars:
-        cv2.createTrackbar(name, CTRL_WINDOW, default, maxval, lambda x: None)
+    for spec in CONTROL_SPECS:
+        cv2.createTrackbar(
+            spec["name"],
+            CTRL_WINDOW,
+            spec["default"],
+            spec["max"],
+            lambda x: None,
+        )
 
 
 def read_params():
-    p = {name: cv2.getTrackbarPos(name, CTRL_WINDOW) for name, _, _ in TRACKBAR_SPECS}
-    for view in EDITABLE_RATIO_VIEWS:
-        for edge_name in EDGE_NAMES:
-            p[ratio_param_key(view, edge_name, "start")] = cv2.getTrackbarPos(
-                ratio_param_key(view, edge_name, "start"),
-                CTRL_WINDOW,
-            )
-            p[ratio_param_key(view, edge_name, "end")] = cv2.getTrackbarPos(
-                ratio_param_key(view, edge_name, "end"),
-                CTRL_WINDOW,
-            )
+    p = DEFAULTS.copy()
+
+    for spec in CONTROL_SPECS:
+        raw_value = cv2.getTrackbarPos(spec["name"], CTRL_WINDOW)
+        if spec["name"] == "inlier_thresh":
+            p[spec["name"]] = raw_value / 100.0
+        else:
+            p[spec["name"]] = raw_value - spec["offset"]
+
+    p["n_samples"] = DEFAULTS["n_samples"]
     return p
 
 
@@ -1447,7 +1466,7 @@ def main():
 
     params = DEFAULTS.copy()
     print(f"Found {len(image_paths)} image(s).")
-    print("Using the main viewer window only. The controls window is disabled.")
+    print("Using the main viewer window plus a controls window for table params.")
     print("Keys: V=cycle view  N/P=next/prev  S=save  Q=quit")
     print_active_params(params)
 
@@ -1465,6 +1484,7 @@ def main():
     else:
         print(f"[table-eval] COCO file not found: {TABLE_EVAL_COCO_PATH}")
 
+    create_controls()
     cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
     cv2.resizeWindow(WINDOW, 1280, 720)
 
@@ -1475,6 +1495,12 @@ def main():
     pending_score_print = True
 
     while True:
+        current_params = read_params()
+        if current_params != params:
+            params = current_params
+            views = None
+            pending_score_print = True
+
         if views is None:
             views, score_info = build_views(
                 image,
