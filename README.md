@@ -34,6 +34,15 @@ Run exactly in the task/example-JSON style:
 
 By default this reads `example_json/input.json` and writes `output/output.json`.
 
+Run the Task 2 deep-learning counter:
+
+```powershell
+.\venv\Scripts\python.exe -X utf8 task2.py train --architecture tiny_cnn --epochs 20 --output output/task2/deep_cnn_ball_count.pt
+.\venv\Scripts\python.exe -X utf8 task2.py
+```
+
+By default `task2.py` reads `input.json`, loads `output/task2/deep_cnn_ball_count.pt`, and writes `output.json`.
+
 Run the detailed number/family evaluation:
 
 ```powershell
@@ -94,6 +103,7 @@ Professor metrics
 ### Main Pipeline
 
 - `task1.py`: self-contained final submission file. It includes view classification, table detection, ball segmentation, ROI feature extraction, ball-number classification, consistency assignment, JSON output, and debug image generation.
+- `task2.py`: self-contained PyTorch CNN regressor for Task 2. It trains from COCO annotations, crops the felt/table region, predicts the total annotated ball count, and exports results in JSON format.
 
 ### Built-In Modes
 
@@ -101,6 +111,22 @@ Professor metrics
 - `python task1.py run ...`: explicit submission mode with optional image/folder inputs.
 - `python task1.py eval ...`: detailed localization and number-derived family evaluation.
 - `python task1.py professor-metrics ...`: professor-style metric report.
+- `python task2.py train ...`: train one CNN architecture and save a checkpoint.
+- `python task2.py eval ...`: compare `tiny_cnn` and `deep_cnn` on a validation split.
+- `python task2.py predict ...` or `python task2.py`: run inference for an input JSON list.
+
+## Task 2 Snapshot
+
+Task 2 was implemented as a deep-learning counting model using PyTorch and OpenCV only.
+
+Validation split comparison (`development_set`, seed 42, 20% validation, quick CPU run):
+
+| Architecture | MAE | RMSE | Rounded MAE | Exact Accuracy | Within +/- 1 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `tiny_cnn` | 3.02 | 3.61 | 3.07 | 0.00 | 0.21 |
+| `deep_cnn` | 3.07 | 3.73 | 3.07 | 0.00 | 0.21 |
+
+The saved default checkpoint uses `tiny_cnn` because it was slightly more stable on CPU.
 
 ## Data Folders
 
