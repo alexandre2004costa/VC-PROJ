@@ -37,11 +37,11 @@ By default this reads `example_json/input.json` and writes `output/output.json`.
 Run the Task 2 deep-learning counter:
 
 ```powershell
-.\venv\Scripts\python.exe -X utf8 task2.py train --architecture tiny_cnn --epochs 20 --output output/task2/deep_cnn_ball_count.pt
+.\venv\Scripts\python.exe -X utf8 task2.py train --architecture hybrid_cnn --epochs 20 --output output/task2/hybrid_cnn_ball_count.pt
 .\venv\Scripts\python.exe -X utf8 task2.py
 ```
 
-By default `task2.py` reads `input.json`, loads `output/task2/deep_cnn_ball_count.pt`, and writes `output.json`.
+By default `task2.py` reads `example_json/input.json`, loads `output/task2/hybrid_cnn_ball_count.pt`, and writes `output/output_task2.json`.
 
 Run the detailed number/family evaluation:
 
@@ -103,7 +103,7 @@ Professor metrics
 ### Main Pipeline
 
 - `task1.py`: self-contained final submission file. It includes view classification, table detection, ball segmentation, ROI feature extraction, ball-number classification, consistency assignment, JSON output, and debug image generation.
-- `task2.py`: self-contained PyTorch CNN regressor for Task 2. It trains from COCO annotations, crops the felt/table region, predicts the total annotated ball count, and exports results in JSON format.
+- `task2.py`: self-contained PyTorch counting pipeline for Task 2. It trains from COCO annotations, crops the felt/table region, can reuse cached `task1` detector counts as an extra feature, predicts the total number of visible balls, and exports results in JSON format.
 
 ### Built-In Modes
 
@@ -119,14 +119,17 @@ Professor metrics
 
 Task 2 was implemented as a deep-learning counting model using PyTorch and OpenCV only.
 
+Important label fix: the COCO file also contains `Dot` annotations. These are extra markings, not extra balls, so Task 2 counts only `Black`, `Cue`, `Solid`, and `Striped`.
+
 Validation split comparison (`development_set`, seed 42, 20% validation, quick CPU run):
 
 | Architecture | MAE | RMSE | Rounded MAE | Exact Accuracy | Within +/- 1 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `tiny_cnn` | 3.02 | 3.61 | 3.07 | 0.00 | 0.21 |
-| `deep_cnn` | 3.07 | 3.73 | 3.07 | 0.00 | 0.21 |
+| `tiny_cnn` | 3.00 | 3.70 | 2.86 | 0.14 | 0.29 |
+| `deep_cnn` | 3.07 | 3.60 | 3.07 | 0.07 | 0.21 |
+| `hybrid_cnn` (`task1` count + CNN) | 2.92 | 3.72 | 2.93 | 0.07 | 0.29 |
 
-The saved default checkpoint uses `tiny_cnn` because it was slightly more stable on CPU.
+The saved default checkpoint uses `hybrid_cnn` because it achieved the best validation MAE in the latest full run.
 
 ## Data Folders
 
