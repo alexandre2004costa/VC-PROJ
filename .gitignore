@@ -8,3 +8,5 @@ __pycache__
 /categorized_images
 /color_prototypes_auto
 /artifacts
+/logs
+*.sh
