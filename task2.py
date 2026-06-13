@@ -16,7 +16,7 @@ import os
 import random
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable
+from typing import Any, Iterable
 
 import cv2
 import numpy as np
@@ -117,6 +117,7 @@ class Sample:
     image_path: Path
     count: float
     detector_count: float = 0.0
+    source: str = "unknown"
 
 
 class BallCountDataset(Dataset):
@@ -363,7 +364,8 @@ def read_coco_counts(
         if not image_path.exists():
             continue
         image_paths_for_cache.append(image_path)
-        samples.append(Sample(image_path=image_path, count=float(counts_by_image_id.get(image_id, 0))))
+        source = image_info.get("extra", {}).get("source", "unknown")
+        samples.append(Sample(image_path=image_path, count=float(counts_by_image_id.get(image_id, 0)), source=source))
 
     if include_task1_counts:
         detector_cache = ensure_task1_counts(
@@ -377,6 +379,7 @@ def read_coco_counts(
                 image_path=sample.image_path,
                 count=sample.count,
                 detector_count=float(detector_cache[image_key(sample.image_path)]),
+                source=sample.source,
             )
             for sample in samples
         ]
@@ -448,7 +451,8 @@ def evaluate_model(
     device: torch.device,
     target_mean: float,
     target_std: float,
-) -> tuple[float, dict[str, float]]:
+    samples: list[Sample] | None = None,
+) -> tuple[float, dict[str, Any]]:
     model.eval()
     loss_fn = nn.SmoothL1Loss()
     losses: list[float] = []
@@ -469,7 +473,17 @@ def evaluate_model(
             targets.extend(denorm_targets.tolist())
             predictions.extend(denorm_predictions.tolist())
 
-    metrics = compute_metrics(np.array(targets, dtype=np.float32), np.array(predictions, dtype=np.float32))
+    targets_arr = np.array(targets, dtype=np.float32)
+    predictions_arr = np.array(predictions, dtype=np.float32)
+    metrics: dict[str, Any] = compute_metrics(targets_arr, predictions_arr)
+
+    if samples is not None:
+        sources = [sample.source for sample in samples]
+        for source in sorted(set(sources)):
+            mask = np.array([s == source for s in sources])
+            metrics[f"by_source/{source}"] = compute_metrics(targets_arr[mask], predictions_arr[mask])
+            metrics[f"by_source/{source}"]["count"] = int(mask.sum())
+
     return float(np.mean(losses)) if losses else 0.0, metrics
 
 
@@ -482,12 +496,12 @@ def train_model(
     learning_rate: float,
     target_mean: float,
     target_std: float,
-) -> tuple[nn.Module, dict[str, float]]:
+) -> tuple[nn.Module, dict[str, Any]]:
     optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate)
     loss_fn = nn.SmoothL1Loss()
     best_state = None
     best_val_mae = float("inf")
-    best_metrics: dict[str, float] = {}
+    best_metrics: dict[str, Any] = {}
     patience = 8
     stale_epochs = 0
 
@@ -607,7 +621,7 @@ def architecture_report(
         train_loader = make_loader(train_samples, args.image_size, args.batch_size, shuffle=True, augment=True, target_mean=mean_count, target_std=std_count, detector_mean=mean_detector, detector_std=std_detector)
         val_loader = make_loader(val_samples, args.image_size, args.batch_size, shuffle=False, augment=False, target_mean=mean_count, target_std=std_count, detector_mean=mean_detector, detector_std=std_detector)
         model = build_model(architecture, args.image_size).to(device)
-        _, metrics = train_model(
+        model, _ = train_model(
             model,
             train_loader=train_loader,
             val_loader=val_loader,
@@ -617,6 +631,7 @@ def architecture_report(
             target_mean=mean_count,
             target_std=std_count,
         )
+        _, metrics = evaluate_model(model, val_loader, device, mean_count, std_count, samples=val_samples)
         results.append({"architecture": architecture, **metrics})
     return results
 
