@@ -89,14 +89,22 @@ def preprocess_image(rgb_image: np.ndarray, image_size: int) -> np.ndarray:
     return resized.astype(np.float32) / 255.0
 
 
-def augment_image(image: np.ndarray) -> np.ndarray:
+AUGMENT_LEVELS = ("none", "light", "heavy")
+
+
+def augment_image(image: np.ndarray, level: str = "light") -> np.ndarray:
+    if level == "none":
+        return image
+
     augmented = image
     if random.random() < 0.5:
         augmented = np.ascontiguousarray(np.fliplr(augmented))
 
-    angle = random.uniform(-8.0, 8.0)
+    max_angle = 8.0 if level == "light" else 20.0
+    angle = random.uniform(-max_angle, max_angle)
     center = (augmented.shape[1] / 2.0, augmented.shape[0] / 2.0)
-    matrix = cv2.getRotationMatrix2D(center, angle, 1.0)
+    scale = 1.0 if level == "light" else random.uniform(0.9, 1.1)
+    matrix = cv2.getRotationMatrix2D(center, angle, scale)
     augmented = cv2.warpAffine(
         augmented,
         matrix,
@@ -105,11 +113,28 @@ def augment_image(image: np.ndarray) -> np.ndarray:
         borderMode=cv2.BORDER_REFLECT_101,
     )
 
-    brightness = random.uniform(0.92, 1.08)
-    contrast = random.uniform(0.92, 1.08)
+    if level == "heavy" and random.random() < 0.5:
+        augmented = np.ascontiguousarray(np.flipud(augmented))
+
+    brightness_range = 0.08 if level == "light" else 0.2
+    contrast_range = 0.08 if level == "light" else 0.2
+    brightness = random.uniform(1.0 - brightness_range, 1.0 + brightness_range)
+    contrast = random.uniform(1.0 - contrast_range, 1.0 + contrast_range)
     augmented = np.clip((augmented - 0.5) * contrast + 0.5, 0.0, 1.0)
     augmented = np.clip(augmented * brightness, 0.0, 1.0)
-    return augmented
+
+    if level == "heavy":
+        hsv = cv2.cvtColor(augmented.astype(np.float32), cv2.COLOR_RGB2HSV)
+        hsv[:, :, 0] = (hsv[:, :, 0] + random.uniform(-15.0, 15.0)) % 360.0
+        hsv[:, :, 1] = np.clip(hsv[:, :, 1] * random.uniform(0.85, 1.15), 0.0, 1.0)
+        augmented = np.clip(cv2.cvtColor(hsv, cv2.COLOR_HSV2RGB), 0.0, 1.0)
+
+        if random.random() < 0.3:
+            h, w = augmented.shape[:2]
+            sigma = random.uniform(0.01, 0.03)
+            augmented = np.clip(augmented + np.random.normal(0.0, sigma, (h, w, 1)), 0.0, 1.0)
+
+    return augmented.astype(np.float32)
 
 
 @dataclass(frozen=True)
@@ -126,6 +151,7 @@ class BallCountDataset(Dataset):
         samples: list[Sample],
         image_size: int,
         augment: bool = False,
+        augment_level: str = "light",
         target_mean: float = 0.0,
         target_std: float = 1.0,
         detector_mean: float = 0.0,
@@ -134,6 +160,7 @@ class BallCountDataset(Dataset):
         self.samples = samples
         self.image_size = image_size
         self.augment = augment
+        self.augment_level = augment_level
         self.target_mean = target_mean
         self.target_std = target_std if target_std > 0 else 1.0
         self.detector_mean = detector_mean
@@ -147,7 +174,7 @@ class BallCountDataset(Dataset):
         image = load_rgb_image(sample.image_path)
         image = preprocess_image(image, self.image_size)
         if self.augment:
-            image = augment_image(image)
+            image = augment_image(image, level=self.augment_level)
         tensor = torch.from_numpy(np.transpose(image, (2, 0, 1)))
         detector_feature = (sample.detector_count - self.detector_mean) / self.detector_std
         detector_tensor = torch.tensor([detector_feature], dtype=torch.float32)
@@ -397,6 +424,24 @@ def split_samples(samples: list[Sample], val_ratio: float, seed: int) -> tuple[l
     return train_samples, val_samples
 
 
+def split_samples_by_source(
+    samples: list[Sample], val_ratio: float, seed: int, val_source: str = "train"
+) -> tuple[list[Sample], list[Sample]]:
+    """Split samples so validation is drawn only from `val_source`.
+
+    Samples from any other source (e.g. "train2") always stay in the
+    training split, since they only exist to add training data and aren't
+    part of the real evaluation target. Falls back to a plain split if no
+    sample has `val_source`.
+    """
+    eligible = [sample for sample in samples if sample.source == val_source]
+    rest = [sample for sample in samples if sample.source != val_source]
+    if not eligible:
+        return split_samples(samples, val_ratio=val_ratio, seed=seed)
+    train_eligible, val_samples = split_samples(eligible, val_ratio=val_ratio, seed=seed)
+    return train_eligible + rest, val_samples
+
+
 def target_stats(samples: list[Sample]) -> tuple[float, float]:
     counts = np.array([sample.count for sample in samples], dtype=np.float32)
     return float(np.mean(counts)), float(np.std(counts) + 1e-6)
@@ -421,11 +466,13 @@ def make_loader(
     target_std: float,
     detector_mean: float,
     detector_std: float,
+    augment_level: str = "light",
 ) -> DataLoader:
     dataset = BallCountDataset(
         samples,
         image_size=image_size,
         augment=augment,
+        augment_level=augment_level,
         target_mean=target_mean,
         target_std=target_std,
         detector_mean=detector_mean,
@@ -584,10 +631,10 @@ def train_command(args: argparse.Namespace) -> None:
         task1_debug_dir=Path(args.task1_debug_dir),
         refresh_task1_cache=args.refresh_task1_cache,
     )
-    train_samples, val_samples = split_samples(samples, val_ratio=args.val_ratio, seed=args.seed)
+    train_samples, val_samples = split_samples_by_source(samples, val_ratio=args.val_ratio, seed=args.seed)
     mean_count, std_count = target_stats(train_samples)
     mean_detector, std_detector = detector_stats(train_samples)
-    train_loader = make_loader(train_samples, args.image_size, args.batch_size, shuffle=True, augment=True, target_mean=mean_count, target_std=std_count, detector_mean=mean_detector, detector_std=std_detector)
+    train_loader = make_loader(train_samples, args.image_size, args.batch_size, shuffle=True, augment=args.augment_level != "none", augment_level=args.augment_level, target_mean=mean_count, target_std=std_count, detector_mean=mean_detector, detector_std=std_detector)
     val_loader = make_loader(val_samples, args.image_size, args.batch_size, shuffle=False, augment=False, target_mean=mean_count, target_std=std_count, detector_mean=mean_detector, detector_std=std_detector)
 
     model = build_model(args.architecture, args.image_size).to(device)
@@ -615,10 +662,10 @@ def architecture_report(
 ) -> list[dict[str, float | str]]:
     results: list[dict[str, float | str]] = []
     for offset, architecture in enumerate(architectures):
-        train_samples, val_samples = split_samples(samples, val_ratio=args.val_ratio, seed=args.seed + offset)
+        train_samples, val_samples = split_samples_by_source(samples, val_ratio=args.val_ratio, seed=args.seed + offset)
         mean_count, std_count = target_stats(train_samples)
         mean_detector, std_detector = detector_stats(train_samples)
-        train_loader = make_loader(train_samples, args.image_size, args.batch_size, shuffle=True, augment=True, target_mean=mean_count, target_std=std_count, detector_mean=mean_detector, detector_std=std_detector)
+        train_loader = make_loader(train_samples, args.image_size, args.batch_size, shuffle=True, augment=args.augment_level != "none", augment_level=args.augment_level, target_mean=mean_count, target_std=std_count, detector_mean=mean_detector, detector_std=std_detector)
         val_loader = make_loader(val_samples, args.image_size, args.batch_size, shuffle=False, augment=False, target_mean=mean_count, target_std=std_count, detector_mean=mean_detector, detector_std=std_detector)
         model = build_model(architecture, args.image_size).to(device)
         model, _ = train_model(
@@ -746,6 +793,7 @@ def build_parser() -> argparse.ArgumentParser:
     train_parser.add_argument("--val-ratio", type=float, default=0.2)
     train_parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
     train_parser.add_argument("--use-task1-counts", action="store_true", default=True, help="Use cached Task 1 detector counts as an extra feature.")
+    train_parser.add_argument("--augment-level", choices=AUGMENT_LEVELS, default="light", help="Training augmentation strength: none, light (flip/rotate/brightness), or heavy (adds vertical flip, larger rotation/scale jitter, hue/saturation, noise).")
 
     eval_parser = subparsers.add_parser("eval", help="Train/evaluate one or more architectures.")
     eval_parser.add_argument("--coco-json", default="new/_annotations.coco.json")
@@ -758,6 +806,7 @@ def build_parser() -> argparse.ArgumentParser:
     eval_parser.add_argument("--val-ratio", type=float, default=0.2)
     eval_parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
     eval_parser.add_argument("--use-task1-counts", action="store_true", default=True, help="Use cached Task 1 detector counts as an extra feature.")
+    eval_parser.add_argument("--augment-level", choices=AUGMENT_LEVELS, default="light", help="Training augmentation strength: none, light (flip/rotate/brightness), or heavy (adds vertical flip, larger rotation/scale jitter, hue/saturation, noise).")
 
     predict_parser = subparsers.add_parser("predict", help="Run inference from an input JSON list.")
     predict_parser.add_argument("--model", default="output/task2/hybrid_cnn_ball_count.pt")
