@@ -37,6 +37,7 @@ from task1 import (
     FELT_S_MARGIN,
     FELT_V_MARGIN,
     MORPH_KERNEL,
+    build_gui_consistent_warp,
     build_felt_mask,
     largest_contour,
     process_image,
@@ -50,6 +51,7 @@ MIN_BALL_COUNT = 0.0
 MAX_BALL_COUNT = 16.0
 DEFAULT_TASK1_CACHE = Path("output/task2/task1_count_cache.json")
 DEFAULT_TASK1_DEBUG_DIR = Path("output/task2/task1_count_debug")
+DEFAULT_WARPED_AUGMENT_PROBABILITY = 0.35
 
 
 def set_seed(seed: int) -> None:
@@ -87,6 +89,14 @@ def preprocess_image(rgb_image: np.ndarray, image_size: int) -> np.ndarray:
     cropped = crop_table_region(rgb_image)
     resized = cv2.resize(cropped, (image_size, image_size), interpolation=cv2.INTER_AREA)
     return resized.astype(np.float32) / 255.0
+
+
+def warp_table_region(rgb_image: np.ndarray) -> np.ndarray | None:
+    bgr_image = cv2.cvtColor(rgb_image, cv2.COLOR_RGB2BGR)
+    warped_bgr = build_gui_consistent_warp(bgr_image)
+    if warped_bgr is None or warped_bgr.size == 0:
+        return None
+    return cv2.cvtColor(warped_bgr, cv2.COLOR_BGR2RGB)
 
 
 AUGMENT_LEVELS = ("none", "light", "heavy")
@@ -156,6 +166,7 @@ class BallCountDataset(Dataset):
         target_std: float = 1.0,
         detector_mean: float = 0.0,
         detector_std: float = 1.0,
+        warped_augment_probability: float = 0.0,
     ) -> None:
         self.samples = samples
         self.image_size = image_size
@@ -165,6 +176,7 @@ class BallCountDataset(Dataset):
         self.target_std = target_std if target_std > 0 else 1.0
         self.detector_mean = detector_mean
         self.detector_std = detector_std if detector_std > 0 else 1.0
+        self.warped_augment_probability = float(np.clip(warped_augment_probability, 0.0, 1.0))
 
     def __len__(self) -> int:
         return len(self.samples)
@@ -172,6 +184,10 @@ class BallCountDataset(Dataset):
     def __getitem__(self, index: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         sample = self.samples[index]
         image = load_rgb_image(sample.image_path)
+        if self.augment and self.warped_augment_probability > 0.0 and random.random() < self.warped_augment_probability:
+            warped_image = warp_table_region(image)
+            if warped_image is not None:
+                image = warped_image
         image = preprocess_image(image, self.image_size)
         if self.augment:
             image = augment_image(image, level=self.augment_level)
@@ -467,6 +483,7 @@ def make_loader(
     detector_mean: float,
     detector_std: float,
     augment_level: str = "light",
+    warped_augment_probability: float = 0.0,
 ) -> DataLoader:
     dataset = BallCountDataset(
         samples,
@@ -477,6 +494,7 @@ def make_loader(
         target_std=target_std,
         detector_mean=detector_mean,
         detector_std=detector_std,
+        warped_augment_probability=warped_augment_probability,
     )
     return DataLoader(dataset, batch_size=batch_size, shuffle=shuffle, num_workers=0)
 
@@ -634,7 +652,7 @@ def train_command(args: argparse.Namespace) -> None:
     train_samples, val_samples = split_samples_by_source(samples, val_ratio=args.val_ratio, seed=args.seed)
     mean_count, std_count = target_stats(train_samples)
     mean_detector, std_detector = detector_stats(train_samples)
-    train_loader = make_loader(train_samples, args.image_size, args.batch_size, shuffle=True, augment=args.augment_level != "none", augment_level=args.augment_level, target_mean=mean_count, target_std=std_count, detector_mean=mean_detector, detector_std=std_detector)
+    train_loader = make_loader(train_samples, args.image_size, args.batch_size, shuffle=True, augment=args.augment_level != "none" or args.warped_augment_probability > 0.0, augment_level=args.augment_level, target_mean=mean_count, target_std=std_count, detector_mean=mean_detector, detector_std=std_detector, warped_augment_probability=args.warped_augment_probability)
     val_loader = make_loader(val_samples, args.image_size, args.batch_size, shuffle=False, augment=False, target_mean=mean_count, target_std=std_count, detector_mean=mean_detector, detector_std=std_detector)
 
     model = build_model(args.architecture, args.image_size).to(device)
@@ -665,7 +683,7 @@ def architecture_report(
         train_samples, val_samples = split_samples_by_source(samples, val_ratio=args.val_ratio, seed=args.seed + offset)
         mean_count, std_count = target_stats(train_samples)
         mean_detector, std_detector = detector_stats(train_samples)
-        train_loader = make_loader(train_samples, args.image_size, args.batch_size, shuffle=True, augment=args.augment_level != "none", augment_level=args.augment_level, target_mean=mean_count, target_std=std_count, detector_mean=mean_detector, detector_std=std_detector)
+        train_loader = make_loader(train_samples, args.image_size, args.batch_size, shuffle=True, augment=args.augment_level != "none" or args.warped_augment_probability > 0.0, augment_level=args.augment_level, target_mean=mean_count, target_std=std_count, detector_mean=mean_detector, detector_std=std_detector, warped_augment_probability=args.warped_augment_probability)
         val_loader = make_loader(val_samples, args.image_size, args.batch_size, shuffle=False, augment=False, target_mean=mean_count, target_std=std_count, detector_mean=mean_detector, detector_std=std_detector)
         model = build_model(architecture, args.image_size).to(device)
         model, _ = train_model(
@@ -794,6 +812,7 @@ def build_parser() -> argparse.ArgumentParser:
     train_parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
     train_parser.add_argument("--use-task1-counts", action="store_true", default=True, help="Use cached Task 1 detector counts as an extra feature.")
     train_parser.add_argument("--augment-level", choices=AUGMENT_LEVELS, default="light", help="Training augmentation strength: none, light (flip/rotate/brightness), or heavy (adds vertical flip, larger rotation/scale jitter, hue/saturation, noise).")
+    train_parser.add_argument("--warped-augment-probability", type=float, default=DEFAULT_WARPED_AUGMENT_PROBABILITY, help="Training-only probability of replacing an input with the Task 1 warped table view before normal preprocessing. Validation/test stay on original images.")
 
     eval_parser = subparsers.add_parser("eval", help="Train/evaluate one or more architectures.")
     eval_parser.add_argument("--coco-json", default="new/_annotations.coco.json")
@@ -807,6 +826,7 @@ def build_parser() -> argparse.ArgumentParser:
     eval_parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
     eval_parser.add_argument("--use-task1-counts", action="store_true", default=True, help="Use cached Task 1 detector counts as an extra feature.")
     eval_parser.add_argument("--augment-level", choices=AUGMENT_LEVELS, default="light", help="Training augmentation strength: none, light (flip/rotate/brightness), or heavy (adds vertical flip, larger rotation/scale jitter, hue/saturation, noise).")
+    eval_parser.add_argument("--warped-augment-probability", type=float, default=DEFAULT_WARPED_AUGMENT_PROBABILITY, help="Training-only probability of replacing an input with the Task 1 warped table view before normal preprocessing. Validation stays on original images.")
 
     predict_parser = subparsers.add_parser("predict", help="Run inference from an input JSON list.")
     predict_parser.add_argument("--model", default="output/task2/hybrid_cnn_ball_count.pt")

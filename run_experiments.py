@@ -10,6 +10,7 @@ Example:
         --datasets train,train_combined \\
         --architectures deep_cnn \\
         --augment-levels none,light,heavy \\
+        --warped-augment-probabilities 0.0,0.35,0.5 \\
         --epochs 20
 """
 
@@ -54,6 +55,7 @@ def build_args(
     epochs: int,
     learning_rate: float,
     augment_level: str,
+    warped_augment_probability: float,
     use_task1_counts: bool,
     task1_cache: str,
     task1_debug_dir: str,
@@ -68,6 +70,7 @@ def build_args(
         epochs=epochs,
         learning_rate=learning_rate,
         augment_level=augment_level,
+        warped_augment_probability=warped_augment_probability,
         use_task1_counts=use_task1_counts,
         task1_cache=task1_cache,
         task1_debug_dir=task1_debug_dir,
@@ -88,11 +91,16 @@ def flatten_metrics(metrics: dict) -> dict:
     return flat
 
 
+def parse_float_list(value: str) -> list[float]:
+    return [float(item.strip()) for item in value.split(",") if item.strip()]
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Sweep task2 training over datasets/architectures/augmentation.")
     parser.add_argument("--datasets", type=parse_list, default=["train"], help=f"Comma-separated dataset names: {', '.join(DATASETS)}")
     parser.add_argument("--architectures", type=parse_list, default=["deep_cnn"], help=f"Comma-separated architectures: {', '.join(MODEL_FACTORIES)} (or 'all')")
     parser.add_argument("--augment-levels", type=parse_list, default=["none", "light", "heavy"], help="Comma-separated augmentation levels: none, light, heavy")
+    parser.add_argument("--warped-augment-probabilities", type=parse_float_list, default=[0.0, 0.35, 0.5], help="Comma-separated probabilities for train-only warped-table augmentation, e.g. 0.0,0.35,0.5")
     parser.add_argument("--epochs", type=int, default=30)
     parser.add_argument("--image-size", type=int, default=160)
     parser.add_argument("--batch-size", type=int, default=16)
@@ -114,6 +122,9 @@ def main() -> None:
     for level in args.augment_levels:
         if level not in ("none", "light", "heavy"):
             raise ValueError(f"Unknown augment level: {level} (choices: none, light, heavy)")
+    for probability in args.warped_augment_probabilities:
+        if not 0.0 <= probability <= 1.0:
+            raise ValueError(f"Invalid warped augment probability: {probability} (must be between 0 and 1)")
 
     device = torch.device("cuda" if torch.cuda.is_available() and not args.cpu else "cpu")
     print(f"device={device}")
@@ -132,33 +143,39 @@ def main() -> None:
         )
 
         for augment_level in args.augment_levels:
-            for architecture in architectures:
-                print(f"\n--- dataset={dataset} architecture={architecture} augment={augment_level} ---")
-                set_seed(args.seed)
-                run_args = build_args(
-                    val_ratio=args.val_ratio,
-                    seed=args.seed,
-                    image_size=args.image_size,
-                    batch_size=args.batch_size,
-                    epochs=args.epochs,
-                    learning_rate=args.learning_rate,
-                    augment_level=augment_level,
-                    use_task1_counts=True,
-                    task1_cache=str(DEFAULT_TASK1_CACHE),
-                    task1_debug_dir=str(DEFAULT_TASK1_DEBUG_DIR),
-                    refresh_task1_cache=False,
-                    cpu=args.cpu,
-                )
-                results = architecture_report([architecture], samples, run_args, device)
-                metrics = flatten_metrics(results[0])
-                row = {
-                    "dataset": dataset,
-                    "architecture": architecture,
-                    "augment_level": augment_level,
-                    **{k: v for k, v in metrics.items() if k != "architecture"},
-                }
-                rows.append(row)
-                print(json.dumps(row, indent=2))
+            for warped_augment_probability in args.warped_augment_probabilities:
+                for architecture in architectures:
+                    print(
+                        f"\n--- dataset={dataset} architecture={architecture} "
+                        f"augment={augment_level} warped_prob={warped_augment_probability:.2f} ---"
+                    )
+                    set_seed(args.seed)
+                    run_args = build_args(
+                        val_ratio=args.val_ratio,
+                        seed=args.seed,
+                        image_size=args.image_size,
+                        batch_size=args.batch_size,
+                        epochs=args.epochs,
+                        learning_rate=args.learning_rate,
+                        augment_level=augment_level,
+                        warped_augment_probability=warped_augment_probability,
+                        use_task1_counts=True,
+                        task1_cache=str(DEFAULT_TASK1_CACHE),
+                        task1_debug_dir=str(DEFAULT_TASK1_DEBUG_DIR),
+                        refresh_task1_cache=False,
+                        cpu=args.cpu,
+                    )
+                    results = architecture_report([architecture], samples, run_args, device)
+                    metrics = flatten_metrics(results[0])
+                    row = {
+                        "dataset": dataset,
+                        "architecture": architecture,
+                        "augment_level": augment_level,
+                        "warped_augment_probability": round(warped_augment_probability, 4),
+                        **{k: v for k, v in metrics.items() if k != "architecture"},
+                    }
+                    rows.append(row)
+                    print(json.dumps(row, indent=2))
 
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -184,7 +201,7 @@ def main() -> None:
 
     # Print a compact summary table sorted by mae.
     print("\n=== Summary (sorted by mae) ===")
-    header = ["dataset", "architecture", "augment_level", "mae", "rmse", "exact_accuracy", "within_1_accuracy"]
+    header = ["dataset", "architecture", "augment_level", "warped_augment_probability", "mae", "rmse", "exact_accuracy", "within_1_accuracy"]
     print(" | ".join(f"{h:>16}" for h in header))
     for row in sorted(rows, key=lambda r: r.get("mae", float("inf"))):
         print(" | ".join(f"{str(row.get(h, '')):>16}" for h in header))
