@@ -125,9 +125,9 @@ Evaluation was run using the **Two-Stage Hybrid Pipeline (YOLOv8m + ResNet18)** 
 
 | Metric | Current Pipeline | Baseline | Delta | Status |
 | :--- | ---: | ---: | ---: | :--- |
-| **Ball Count MAE** | **0.0600** | 8.9400 | -8.8800 | 🏆 Supreme |
-| **Ball Count Accuracy** | **96.00%** | 10.00% | +86.00% | 🏆 Supreme |
-| **BBox Detection IoU** | **0.8983** | 0.3566 | +0.5417 | 🏆 Supreme |
+| **Ball Count MAE** | **0.0600** | 8.9400 | -8.8800 | Better |
+| **Ball Count Accuracy** | **96.00%** | 10.00% | +86.00% | Better |
+| **BBox Detection IoU** | **0.8983** | 0.3566 | +0.5417 | Better |
 | Average undetected balls | 0.39% | 47.62% | -47.23% | Better |
 | Average correctly classified | **98.97%** | 6.71% | +92.26% | Better |
 | Average incorrectly classified | 0.64% | 45.67% | -45.03% | Better |
