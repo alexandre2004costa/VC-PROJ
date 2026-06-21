@@ -55,6 +55,21 @@ Run the professor-style metrics:
 .\venv\Scripts\python.exe -X utf8 task1.py professor-metrics --images-dir development_set --coco-json new/_annotations.coco.json --debug-dir eval_output/professor_metrics_development --iou-threshold 0.3 --compare-baseline
 ```
 
+Run the Supreme Task 1 Pipeline (YOLOv8 + ResNet18):
+```powershell
+.\venv\Scripts\python.exe -X utf8 task1_ultimate.py
+```
+
+Run the Task 2 Global Counting Regressor (Visual Inference):
+```powershell
+.\venv\Scripts\python.exe -X utf8 visualiza_task2.py
+```
+
+Run the Task 3 Deep Visual Table Retrieval (Feature Extraction):
+```powershell
+.\venv\Scripts\python.exe -X utf8 task3_retrieval.py
+```
+
 ## Main Outputs
 
 - `output/ball_numbers.json`: predictions produced by `task1.py`.
@@ -62,6 +77,10 @@ Run the professor-style metrics:
 - `output/ball_number_debug/`: images with final numbered detections.
 - `eval_output/ball_number_eval_development/`: evaluation overlays, masks, and debug images for the development set.
 - `eval_output/professor_metrics_development/`: debug images generated while computing professor-style metrics.
+
+- `eval_output/ultimate_pipeline/`: Output of the Two-Stage Hybrid Pipeline (YOLO + ResNet18).
+- `eval_output/task2_cnn_visual/`: Side-by-side inference images comparing GT total count vs. global CNN predictions.
+- `eval_output/task3_retrieval_deep/`: Side-by-side visual validation of the Deep Retrieval task (Test image vs. Nearest Neighbor from another video source).
 
 ## Current Development-Set Results
 
@@ -114,6 +133,28 @@ Professor metrics
 - `python task2.py train ...`: train one CNN architecture and save a checkpoint.
 - `python task2.py eval ...`: compare `tiny_cnn` and `deep_cnn` on a validation split.
 - `python task2.py predict ...` or `python task2.py`: run inference for an input JSON list.
+
+
+### Cluster / Deep Learning Pipeline
+- `unifica_dados.py`: Cleans and merges multiple datasets into a unified YOLO-format dataset to fix original label noise.
+- `train_phase2_class.py`: Trains a ResNet18 classifier on YOLO bounding box crops.
+- `train_task2_cnn.py`: Trains a ResNet18 regressor on the entire table image for global ball counting.
+- `sweep_confidence.py`: Runs a hyperparameter sweep to find the exact YOLO confidence threshold that minimizes counting errors.
+- `task1_ultimate.py`: The final Two-Stage Pipeline (YOLOv8 Hunter + ResNet18 Inspector) that achieves near-perfect metrics.
+- `task3_retrieval.py`: Uses a truncated ResNet18 to extract 512-dimensional visual features and retrieves the most similar table state using Cosine Distance, implementing a strict cross-video filter to prevent adjacent frame leakage.
+
+## Deep Learning Evolution & Results
+To improve upon the baseline CV metrics, we deployed a Deep Learning pipeline utilizing the NVIDIA L40S cluster:
+
+**Task 1 (YOLOv8 + ResNet18 Hybrid):**
+A hyperparameter sweep determined an optimal confidence threshold (0.79), driving the Ball Count MAE down to **0.06** and boosting correct classification to **98.97%**.
+
+**Task 2 (Global Counting Regressor):**
+After fixing label noise ("GIGO" issue where wooden table dots were annotated as balls), a ResNet18 trained globally on the table achieved a **MAE of 0.40 balls**.
+
+**Task 3 (Table Retrieval):**
+Implemented Deep Feature Extraction using a ResNet18 to create a 512-dimensional visual footprint per table. A Cross-Video Source Exclusion filter was built to prevent adjacent-frame Data Leakage, ensuring true semantic similarity matching.
+
 
 ## Task 2 Snapshot
 

@@ -24,7 +24,7 @@ def hybrid_detect_ball_numbers(image_path, debug_dir=task1.DEFAULT_DEBUG_DIR, to
         ext = ".png"
 
     # 1. O YOLO (Caçador) encontra as bolas instantaneamente
-    results = YOLO_MODEL(image, verbose=False, conf=0.85)[0]
+    results = YOLO_MODEL(image, verbose=False, conf=0.79)[0]
     
     predictions = []
     idx = 1
