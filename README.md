@@ -117,6 +117,31 @@ Professor metrics
 | Average correctly classified balls | 85.69% |
 | Average incorrectly classified balls | 6.51% |
 
+## New Pipeline Results (Development Set)
+
+Evaluation was run using the **Two-Stage Hybrid Pipeline (YOLOv8m + ResNet18)** with the optimized Confidence Threshold of `0.79`.
+
+### Task 1: Professor Metrics Comparison
+
+| Metric | Current Pipeline | Baseline | Delta | Status |
+| :--- | ---: | ---: | ---: | :--- |
+| **Ball Count MAE** | **0.0600** | 8.9400 | -8.8800 | 🏆 Supreme |
+| **Ball Count Accuracy** | **96.00%** | 10.00% | +86.00% | 🏆 Supreme |
+| **BBox Detection IoU** | **0.8983** | 0.3566 | +0.5417 | 🏆 Supreme |
+| Average undetected balls | 0.39% | 47.62% | -47.23% | Better |
+| Average correctly classified | **98.97%** | 6.71% | +92.26% | Better |
+| Average incorrectly classified | 0.64% | 45.67% | -45.03% | Better |
+
+### Task 2: Global CNN Regression Metrics
+
+Model: `ResNet18` (Feature Regression) trained on the 630 unified dataset images (preventing the "Dots" GIGO issue).
+
+| Architecture | Metric | Value |
+| :--- | :--- | ---: |
+| Old Hybrid (`task1` count + CNN) | MAE | 2.92 balls |
+| **New ResNet18 (Global Vision)** | **MAE** | **0.40 balls** |
+
+
 ## File Map
 
 ### Main Pipeline
