@@ -309,6 +309,22 @@ def build_retrieval_index(cache_map: dict[str, Path]) -> dict[str, np.ndarray]:
     return {name: top_view_descriptor(load_bgr_image(path)) for name, path in cache_map.items()}
 
 
+def canonical_table_id(image_name: str) -> str:
+    """Collapse view/hash variants into a stable table identifier.
+
+    Examples:
+    - 10a_png.rf.xxx.jpg -> 10
+    - 21t_png.rf.xxx.jpg -> 21
+    - 42_png.rf.xxx.jpg  -> 42
+    """
+    stem = Path(image_name).stem
+    stem = stem.split(".rf")[0]
+    prefix = stem.split("_")[0]
+    if prefix and prefix[-1] in {"a", "t", "f"} and prefix[:-1].isdigit():
+        return prefix[:-1]
+    return prefix
+
+
 def filter_gallery_excluding_queries(
     gallery_cache_map: dict[str, Path],
     query_cache_map: dict[str, Path],
@@ -316,6 +332,19 @@ def filter_gallery_excluding_queries(
     """Remove exact query-image name overlaps from retrieval gallery."""
     query_names = set(query_cache_map)
     return {name: path for name, path in gallery_cache_map.items() if name not in query_names}
+
+
+def filter_gallery_excluding_table_groups(
+    gallery_cache_map: dict[str, Path],
+    query_cache_map: dict[str, Path],
+) -> dict[str, Path]:
+    """Remove gallery images that belong to the same table-group ids as queries."""
+    query_group_ids = {canonical_table_id(name) for name in query_cache_map}
+    return {
+        name: path
+        for name, path in gallery_cache_map.items()
+        if canonical_table_id(name) not in query_group_ids
+    }
 
 
 def retrieve_nearest_table(
@@ -334,6 +363,22 @@ def retrieve_nearest_table(
             best_name = train_name
             best_distance = distance
     return best_name, best_distance
+
+
+def retrieve_topk_tables(
+    query_image_name: str,
+    query_cache_map: dict[str, Path],
+    train_index: dict[str, np.ndarray],
+    k: int = 5,
+) -> list[tuple[str, float]]:
+    if not train_index:
+        raise ValueError("Retrieval gallery is empty after filtering overlaps.")
+    query_desc = top_view_descriptor(load_bgr_image(query_cache_map[query_image_name]))
+    ranked: list[tuple[str, float]] = []
+    for train_name, train_desc in train_index.items():
+        ranked.append((train_name, cosine_distance(query_desc, train_desc)))
+    ranked.sort(key=lambda item: item[1])
+    return ranked[:k]
 
 
 def plot_image_grid(items: list[tuple[str, Path]], cols: int = 2, figsize: tuple[int, int] = (12, 8)) -> None:

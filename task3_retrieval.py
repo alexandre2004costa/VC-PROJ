@@ -1,137 +1,137 @@
-import os
-import cv2
-import torch
-import torch.nn as nn
-from torchvision import models, transforms
-from PIL import Image
+from __future__ import annotations
+
+import random
 from pathlib import Path
+
+import cv2
 import numpy as np
-from scipy.spatial.distance import cosine
 
-# ==========================================
-# 1. CARREGAR OS MODELOS GLOBAIS
-# ==========================================
-device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+from task3_utils import (
+    cache_top_views,
+    canonical_table_id,
+    filter_gallery_excluding_table_groups,
+    retrieve_topk_tables,
+)
 
-print("A carregar CNN (ResNet18) como Extrator de Features Visuais...")
-resnet = models.resnet18(weights=models.ResNet18_Weights.DEFAULT)
-feature_extractor = nn.Sequential(*list(resnet.children())[:-1])
-feature_extractor = feature_extractor.to(device)
-feature_extractor.eval()
 
-transform = transforms.Compose([
-    transforms.Resize((224, 224)),
-    transforms.ToTensor(),
-    transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
-])
+ROOT = Path(__file__).resolve().parent
+OUTPUT_DIR = ROOT / "eval_output" / "task3_retrieval_baseline"
+TOP_VIEW_DIR = ROOT / "output" / "task3_retrieval"
 
-# ==========================================
-# 2. FUNÇÕES AUXILIARES
-# ==========================================
-def get_image_embedding(img_path):
-    img = Image.open(img_path).convert('RGB')
-    tensor = transform(img).unsqueeze(0).to(device)
-    with torch.no_grad():
-        features = feature_extractor(tensor)
-    return features.cpu().numpy().flatten()
 
-def get_all_images(folder_path):
-    extensions = ('*.png', '*.jpg', '*.jpeg', '*.PNG', '*.JPG', '*.JPEG')
-    files = []
-    for ext in extensions:
-        files.extend(Path(folder_path).glob(ext))
-    return files
+def resolve_existing_dir(candidates: list[Path]) -> Path:
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate
+    joined = "\n".join(f"- {path}" for path in candidates)
+    raise FileNotFoundError(f"None of the candidate directories exist:\n{joined}")
 
-def get_video_source(filename):
-    """ Extrai o prefixo (ex: 'ext1', 'princ') para evitar a Batota (Data Leakage) """
-    return filename.split('_')[0]
 
-# ==========================================
-# 3. CONSTRUÇÃO DA BASE DE DADOS
-# ==========================================
-def build_training_database():
-    train_dir = Path("datasets/yolo_unified/train/images")
-    train_images = get_all_images(train_dir)
-    
-    db = []
-    if not train_images:
-        return db
-        
-    print(f"A extrair impressões digitais de {len(train_images)} imagens de treino...")
-    for img_path in train_images:
-        emb = get_image_embedding(img_path)
-        db.append({"path": str(img_path), "embedding": emb})
-    return db
+TRAIN_DIR = resolve_existing_dir(
+    [
+        ROOT / "train",
+        ROOT / "datasets" / "yolo_unified" / "train" / "images",
+    ]
+)
+VAL_DIR = resolve_existing_dir(
+    [
+        ROOT / "development_set",
+        ROOT / "datasets" / "yolo_unified" / "valid" / "images",
+        ROOT / "datasets" / "yolo_unified" / "test" / "images",
+    ]
+)
 
-# ==========================================
-# 4. LÓGICA PRINCIPAL DE RETRIEVAL
-# ==========================================
-def main():
-    print("==================================================")
-    print(" TAREFA 3: DEEP VISUAL TABLE RETRIEVAL (ResNet18) ")
-    print("==================================================\n")
-    
-    database = build_training_database()
-    if not database:
-        print("ERRO: A base de dados de treino está vazia. Verifica os caminhos!")
-        return
-        
-    valid_dir = Path("datasets/yolo_unified/valid/images")
-    test_images = get_all_images(valid_dir)
-    print(f"Encontradas {len(test_images)} imagens de teste na pasta de validação.")
-    
-    os.makedirs("eval_output/task3_retrieval_deep", exist_ok=True)
-    
-    print("\nA procurar as mesas mais semelhantes (com filtro de diversidade de vídeo)...")
-    
-    import random
+
+def build_index_from_cache(cache_map: dict[str, Path]) -> dict[str, np.ndarray]:
+    from task3_utils import build_retrieval_index
+
+    return build_retrieval_index(cache_map)
+
+
+def resize_to_height(image: np.ndarray, height: int) -> np.ndarray:
+    width = max(1, int(image.shape[1] * (height / image.shape[0])))
+    return cv2.resize(image, (width, height), interpolation=cv2.INTER_AREA)
+
+
+def render_topk_strip(
+    query_name: str,
+    query_path: Path,
+    matches: list[tuple[str, float]],
+    gallery_cache: dict[str, Path],
+    output_path: Path,
+) -> None:
+    panels: list[np.ndarray] = []
+
+    query_img = cv2.imread(str(query_path))
+    if query_img is None:
+        raise ValueError(f"Failed to read query top view: {query_path}")
+    query_panel = resize_to_height(query_img, 260)
+    cv2.rectangle(query_panel, (0, 0), (query_panel.shape[1], 34), (0, 0, 0), -1)
+    cv2.putText(query_panel, f"QUERY {query_name}", (8, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
+    panels.append(query_panel)
+
+    for rank, (match_name, distance) in enumerate(matches, start=1):
+        match_img = cv2.imread(str(gallery_cache[match_name]))
+        if match_img is None:
+            raise ValueError(f"Failed to read match top view: {gallery_cache[match_name]}")
+        match_panel = resize_to_height(match_img, 260)
+        cv2.rectangle(match_panel, (0, 0), (match_panel.shape[1], 50), (0, 0, 0), -1)
+        cv2.putText(match_panel, f"TOP {rank}: {match_name}", (8, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 0), 2)
+        cv2.putText(
+            match_panel,
+            f"dist={distance:.3f} id={canonical_table_id(match_name)}",
+            (8, 42),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.5,
+            (255, 255, 255),
+            1,
+        )
+        panels.append(match_panel)
+
+    canvas = np.hstack(panels)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    cv2.imwrite(str(output_path), canvas)
+
+
+def main() -> None:
+    print("==========================================================")
+    print(" TASK 3: BASELINE-STYLE TABLE RETRIEVAL (TOP-VIEW + TOP5) ")
+    print("==========================================================\n")
+
+    train_top_views = cache_top_views(TRAIN_DIR, TOP_VIEW_DIR / "train_top_views")
+    val_top_views = cache_top_views(VAL_DIR, TOP_VIEW_DIR / "val_top_views")
+    gallery_top_views = filter_gallery_excluding_table_groups(train_top_views, val_top_views)
+
+    if not gallery_top_views:
+        raise ValueError("Retrieval gallery is empty after excluding overlapping table groups.")
+
+    print(f"Train top-views: {len(train_top_views)}")
+    print(f"Validation top-views: {len(val_top_views)}")
+    print(f"Gallery after table-group filter: {len(gallery_top_views)}")
+
+    train_index = build_index_from_cache(gallery_top_views)
+
     random.seed(42)
-    sample_tests = random.sample(test_images, min(5, len(test_images)))
+    query_names = sorted(val_top_views)
+    sample_queries = random.sample(query_names, min(5, len(query_names)))
 
-    for query_img in sample_tests:
-        query_emb = get_image_embedding(query_img)
-        query_source = get_video_source(query_img.name)
-        
-        best_match_path = None
-        min_dist = float('inf')
-        
-        for item in database:
-            db_img_name = Path(item["path"]).name
-            db_source = get_video_source(db_img_name)
-            
-            # FILTRO ANTI-BATOTA: Proíbe imagens do mesmo vídeo original!
-            if query_source == db_source:
-                continue 
-                
-            dist = cosine(query_emb, item["embedding"])
-            
-            if dist < min_dist:
-                min_dist = dist
-                best_match_path = item["path"]
-                
-        if best_match_path is None:
-            print(f"Teste: {query_img.name} -> Nenhuma mesa alternativa encontrada.")
-            continue
-            
-        match_source = get_video_source(Path(best_match_path).name)
-        print(f"Teste ({query_source}): {query_img.name[:15]}... -> Gêmea ({match_source}): {Path(best_match_path).name[:15]}... (Distância: {min_dist:.4f})")
-        
-        # Gerar a imagem qualitativa
-        img1 = cv2.imread(str(query_img))
-        img2 = cv2.imread(best_match_path)
-        
-        h = 400
-        w1 = int(img1.shape[1] * (h / img1.shape[0]))
-        w2 = int(img2.shape[1] * (h / img2.shape[0]))
-        
-        combined = np.hstack((cv2.resize(img1, (w1, h)), cv2.resize(img2, (w2, h))))
-        cv2.rectangle(combined, (0, 0), (combined.shape[1], 40), (0,0,0), -1)
-        cv2.putText(combined, f"TESTE ({query_source})", (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255,255,255), 2)
-        cv2.putText(combined, f"GÊMEA (Outro video: {match_source})", (w1 + 10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0,255,0), 2)
-        
-        cv2.imwrite(f"eval_output/task3_retrieval_deep/match_{query_img.name}", combined)
-        
-    print("\nVisualizações guardadas em: eval_output/task3_retrieval_deep/")
+    print("\nTop-5 retrieval examples:")
+    for query_name in sample_queries:
+        topk = retrieve_topk_tables(query_name, val_top_views, train_index, k=5)
+        print(f"\nQuery: {query_name} (group={canonical_table_id(query_name)})")
+        for rank, (match_name, distance) in enumerate(topk, start=1):
+            print(f"  {rank}. {match_name} | group={canonical_table_id(match_name)} | dist={distance:.4f}")
+
+        render_topk_strip(
+            query_name=query_name,
+            query_path=val_top_views[query_name],
+            matches=topk,
+            gallery_cache=gallery_top_views,
+            output_path=OUTPUT_DIR / f"top5_{Path(query_name).stem}.jpg",
+        )
+
+    print(f"\nVisualizations saved to: {OUTPUT_DIR}")
+
 
 if __name__ == "__main__":
     main()

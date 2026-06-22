@@ -65,7 +65,7 @@ Run the Task 2 Global Counting Regressor (Visual Inference):
 .\venv\Scripts\python.exe -X utf8 visualiza_task2.py
 ```
 
-Run the Task 3 Deep Visual Table Retrieval (Feature Extraction):
+Run the Task 3 baseline-style table retrieval:
 ```powershell
 .\venv\Scripts\python.exe -X utf8 task3_retrieval.py
 ```
@@ -80,7 +80,7 @@ Run the Task 3 Deep Visual Table Retrieval (Feature Extraction):
 
 - `eval_output/ultimate_pipeline/`: Output of the Two-Stage Hybrid Pipeline (YOLO + ResNet18).
 - `eval_output/task2_cnn_visual/`: Side-by-side inference images comparing GT total count vs. global CNN predictions.
-- `eval_output/task3_retrieval_deep/`: Side-by-side visual validation of the Deep Retrieval task (Test image vs. Nearest Neighbor from another video source).
+- `eval_output/task3_retrieval_baseline/`: Top-5 qualitative retrieval strips built from canonical table top-views.
 
 ## Current Development-Set Results
 
@@ -166,7 +166,7 @@ Model: `ResNet18` (Feature Regression) trained on the 630 unified dataset images
 - `train_task2_cnn.py`: Trains a ResNet18 regressor on the entire table image for global ball counting.
 - `sweep_confidence.py`: Runs a hyperparameter sweep to find the exact YOLO confidence threshold that minimizes counting errors.
 - `task1_ultimate.py`: The final Two-Stage Pipeline (YOLOv8 Hunter + ResNet18 Inspector) that achieves near-perfect metrics.
-- `task3_retrieval.py`: Uses a truncated ResNet18 to extract 512-dimensional visual features and retrieves the most similar table state using Cosine Distance, implementing a strict cross-video filter to prevent adjacent frame leakage.
+- `task3_retrieval.py`: Baseline-style retrieval script that warps each table to a canonical top view, builds a compact appearance descriptor, and returns top-5 nearest training tables while filtering same table-group leakage.
 
 ## Deep Learning Evolution & Results
 To improve upon the baseline CV metrics, we deployed a Deep Learning pipeline utilizing the NVIDIA L40S cluster:
@@ -178,7 +178,7 @@ A hyperparameter sweep determined an optimal confidence threshold (0.79), drivin
 After fixing label noise ("GIGO" issue where wooden table dots were annotated as balls), a ResNet18 trained globally on the table achieved a **MAE of 0.40 balls**.
 
 **Task 3 (Table Retrieval):**
-Implemented Deep Feature Extraction using a ResNet18 to create a 512-dimensional visual footprint per table. A Cross-Video Source Exclusion filter was built to prevent adjacent-frame Data Leakage, ensuring true semantic similarity matching.
+Adapted to the professor baseline by using canonical top-view warping plus nearest-neighbour retrieval over compact table descriptors. The script now reports top-5 matches and excludes same table-group variants (`a/t/f`) from the gallery to avoid leakage.
 
 
 ## Task 2 Snapshot
