@@ -23,6 +23,7 @@ import numpy as np
 import torch
 from torch import nn
 from torch.utils.data import DataLoader, Dataset
+from torchvision import models as tv_models
 
 from task1 import (
     AREA_MAX,
@@ -280,10 +281,26 @@ class HybridCountCNN(nn.Module):
         return self.regressor(fused)
 
 
+class ResNet18CountCNN(nn.Module):
+    """Rafael's global-image regressor (ResNet18 + linear head), wired into the
+    shared task2 pipeline so it trains/evaluates under the same data, split,
+    augmentation and metrics as the other architectures."""
+
+    def __init__(self, image_size: int) -> None:
+        super().__init__()
+        backbone = tv_models.resnet18(weights=tv_models.ResNet18_Weights.DEFAULT)
+        backbone.fc = nn.Linear(backbone.fc.in_features, 1)
+        self.backbone = backbone
+
+    def forward(self, x: torch.Tensor, detector_count: torch.Tensor | None = None) -> torch.Tensor:
+        return self.backbone(x)
+
+
 MODEL_FACTORIES = {
     "tiny_cnn": TinyCountCNN,
     "deep_cnn": DeepCountCNN,
     "hybrid_cnn": HybridCountCNN,
+    "resnet18_global": ResNet18CountCNN,
 }
 
 
