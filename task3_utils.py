@@ -2,6 +2,7 @@
 
 This module keeps the notebook compact by bundling:
 - COCO -> YOLO dataset export for single-class ball detection
+- COCO -> YOLO dataset export for multi-class ball detection (position + family)
 - simple evaluation helpers for YOLO predictions
 - top-view caching via the existing task1 table warp
 - table-retrieval descriptors based on warped-table appearance
@@ -11,6 +12,7 @@ from __future__ import annotations
 
 import json
 import math
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -24,6 +26,7 @@ from task1 import build_gui_consistent_warp
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 BALL_CATEGORY_NAMES = {"Black", "Cue", "Solid", "Striped", "balls"}
+BALL_FAMILY_CLASSES = ["Black", "Cue", "Solid", "Striped"]
 
 
 @dataclass(frozen=True)
@@ -413,3 +416,268 @@ def save_detection_overlay(
         cv2.rectangle(overlay, (int(x1), int(y1)), (int(x2), int(y2)), (255, 0, 0), 2)
     cv2.imwrite(str(output_path), overlay)
     return output_path
+
+
+# --- Multi-class (position + family) detection: dataset export, inference, eval ---
+
+
+def load_coco_records_multiclass(
+    coco_json: Path,
+    images_dir: Path,
+    class_names: list[str] = BALL_FAMILY_CLASSES,
+) -> tuple[list[ImageRecord], dict[int, list[tuple[list[float], int]]]]:
+    """Like `load_coco_records`, but keeps each box's category as a class index
+    into `class_names` instead of discarding it. Categories not in `class_names`
+    (e.g. "Dot") are dropped entirely, matching the professor's spec."""
+    with coco_json.open("r", encoding="utf-8") as handle:
+        payload = json.load(handle)
+
+    category_name_by_id = {int(cat["id"]): str(cat["name"]) for cat in payload["categories"]}
+    class_index_by_category_id = {
+        category_id: class_names.index(name)
+        for category_id, name in category_name_by_id.items()
+        if name in class_names
+    }
+
+    boxes_by_image_id: dict[int, list[tuple[list[float], int]]] = {}
+    for ann in payload["annotations"]:
+        category_id = int(ann["category_id"])
+        if category_id not in class_index_by_category_id:
+            continue
+        image_id = int(ann["image_id"])
+        boxes_by_image_id.setdefault(image_id, []).append(
+            ([float(v) for v in ann["bbox"]], class_index_by_category_id[category_id])
+        )
+
+    records: list[ImageRecord] = []
+    for image_info in payload["images"]:
+        image_path = images_dir / image_info["file_name"]
+        if not image_path.exists():
+            stem = Path(image_info["file_name"]).stem.split(".rf")[0]
+            matches = sorted(images_dir.glob(f"{stem}*"))
+            if matches:
+                image_path = matches[0]
+        if not image_path.exists():
+            continue
+        records.append(
+            ImageRecord(
+                image_id=int(image_info["id"]),
+                file_name=str(image_info["file_name"]),
+                image_path=image_path,
+                width=int(image_info["width"]),
+                height=int(image_info["height"]),
+            )
+        )
+
+    return records, boxes_by_image_id
+
+
+def export_multiclass_split_to_yolo(
+    records: list[ImageRecord],
+    boxes_by_image_id: dict[int, list[tuple[list[float], int]]],
+    image_out_dir: Path,
+    label_out_dir: Path,
+) -> int:
+    ensure_dir(image_out_dir)
+    ensure_dir(label_out_dir)
+    count = 0
+    for record in records:
+        target_image = image_out_dir / record.image_path.name
+        if not target_image.exists():
+            target_image.write_bytes(record.image_path.read_bytes())
+
+        label_lines = []
+        for bbox, class_idx in boxes_by_image_id.get(record.image_id, []):
+            cx, cy, w, h = coco_bbox_to_yolo(bbox, record.width, record.height)
+            label_lines.append(f"{class_idx} {cx:.6f} {cy:.6f} {w:.6f} {h:.6f}")
+
+        label_path = label_out_dir / f"{record.image_path.stem}.txt"
+        label_path.write_text("\n".join(label_lines), encoding="utf-8")
+        count += 1
+    return count
+
+
+def prepare_multiclass_yolo_dataset(
+    train_images_dir: Path,
+    train_coco_json: Path,
+    val_images_dir: Path,
+    val_coco_json: Path,
+    output_dir: Path,
+    class_names: list[str] = BALL_FAMILY_CLASSES,
+) -> Path:
+    train_records, train_boxes = load_coco_records_multiclass(train_coco_json, train_images_dir, class_names)
+    val_records, val_boxes = load_coco_records_multiclass(val_coco_json, val_images_dir, class_names)
+
+    export_multiclass_split_to_yolo(
+        train_records, train_boxes, output_dir / "images" / "train", output_dir / "labels" / "train"
+    )
+    export_multiclass_split_to_yolo(
+        val_records, val_boxes, output_dir / "images" / "val", output_dir / "labels" / "val"
+    )
+
+    dataset_yaml = output_dir / "dataset.yaml"
+    names_block = "\n".join(f"  {idx}: {name}" for idx, name in enumerate(class_names))
+    dataset_yaml.write_text(
+        "\n".join(
+            [
+                f"path: {output_dir.resolve().as_posix()}",
+                "train: images/train",
+                "val: images/val",
+                "names:",
+                names_block,
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    return dataset_yaml
+
+
+def run_yolo_multiclass_predictions(
+    model: Any, images_dir: Path, conf: float = 0.25
+) -> dict[str, list[tuple[list[float], int, float]]]:
+    """Returns, per image name, a list of (box_xyxy, class_idx, confidence)."""
+    predictions: dict[str, list[tuple[list[float], int, float]]] = {}
+    image_paths = sorted(path for path in images_dir.iterdir() if path.suffix.lower() in IMAGE_EXTENSIONS)
+    results = model.predict(source=[str(path) for path in image_paths], conf=conf, verbose=False)
+    for image_path, result in zip(image_paths, results):
+        entries: list[tuple[list[float], int, float]] = []
+        if result.boxes is not None and len(result.boxes) > 0:
+            xyxy = result.boxes.xyxy.detach().cpu().numpy()
+            classes = result.boxes.cls.detach().cpu().numpy()
+            confs = result.boxes.conf.detach().cpu().numpy()
+            for box, cls_idx, conf_value in zip(xyxy, classes, confs):
+                entries.append(([float(v) for v in box], int(cls_idx), float(conf_value)))
+        predictions[image_path.name] = entries
+    return predictions
+
+
+def greedy_match_with_class(
+    pred_boxes: list[list[float]],
+    target_boxes: list[list[float]],
+    iou_threshold: float = 0.5,
+) -> list[tuple[int, int, float]]:
+    """Class-agnostic greedy IoU matching. Returns (pred_idx, target_idx, iou) triples."""
+    candidates: list[tuple[float, int, int]] = []
+    for pred_idx, pred_box in enumerate(pred_boxes):
+        for target_idx, target_box in enumerate(target_boxes):
+            iou = compute_iou(pred_box, target_box)
+            if iou >= iou_threshold:
+                candidates.append((iou, pred_idx, target_idx))
+
+    candidates.sort(reverse=True)
+    used_preds: set[int] = set()
+    used_targets: set[int] = set()
+    matches: list[tuple[int, int, float]] = []
+    for iou, pred_idx, target_idx in candidates:
+        if pred_idx in used_preds or target_idx in used_targets:
+            continue
+        used_preds.add(pred_idx)
+        used_targets.add(target_idx)
+        matches.append((pred_idx, target_idx, iou))
+    return matches
+
+
+def evaluate_multiclass_detection_predictions(
+    predictions_by_name: dict[str, list[tuple[list[float], int, float]]],
+    coco_json: Path,
+    images_dir: Path,
+    class_names: list[str] = BALL_FAMILY_CLASSES,
+    iou_threshold: float = 0.5,
+) -> dict[str, Any]:
+    """Evaluates a multi-class detector two ways:
+    - localization_*: class-agnostic box metrics, comparable to the single-class detector.
+    - class_*: strict metrics where a true positive requires both IoU match AND correct class,
+      which is what the professor's "position + class" spec actually asks for.
+    """
+    records, boxes_by_image_id = load_coco_records_multiclass(coco_json, images_dir, class_names)
+
+    matched_ious: list[float] = []
+    localized_tp = localized_fp = localized_fn = 0
+    class_correct_given_localized = 0
+    per_class = {name: {"tp": 0, "fp": 0, "fn": 0} for name in class_names}
+    confusion: Counter[tuple[str, str]] = Counter()
+
+    for record in records:
+        targets = boxes_by_image_id.get(record.image_id, [])
+        target_boxes = [coco_xywh_to_xyxy(box) for box, _ in targets]
+        target_classes = [class_idx for _, class_idx in targets]
+        preds = predictions_by_name.get(record.image_path.name, [])
+        pred_boxes = [box for box, _, _ in preds]
+        pred_classes = [class_idx for _, class_idx, _ in preds]
+
+        matches = greedy_match_with_class(pred_boxes, target_boxes, iou_threshold)
+        matched_pred_idx = {pred_idx for pred_idx, _, _ in matches}
+        matched_target_idx = {target_idx for _, target_idx, _ in matches}
+
+        localized_tp += len(matches)
+        localized_fp += len(pred_boxes) - len(matches)
+        localized_fn += len(target_boxes) - len(matches)
+        matched_ious.extend(iou for _, _, iou in matches)
+
+        for pred_idx, target_idx, _ in matches:
+            true_name = class_names[target_classes[target_idx]]
+            pred_name = class_names[pred_classes[pred_idx]]
+            if true_name == pred_name:
+                class_correct_given_localized += 1
+                per_class[true_name]["tp"] += 1
+            else:
+                confusion[(true_name, pred_name)] += 1
+                per_class[true_name]["fn"] += 1
+                per_class[pred_name]["fp"] += 1
+
+        for target_idx in range(len(target_boxes)):
+            if target_idx not in matched_target_idx:
+                per_class[class_names[target_classes[target_idx]]]["fn"] += 1
+        for pred_idx in range(len(pred_boxes)):
+            if pred_idx not in matched_pred_idx:
+                per_class[class_names[pred_classes[pred_idx]]]["fp"] += 1
+
+    loc_precision = localized_tp / max(1, localized_tp + localized_fp)
+    loc_recall = localized_tp / max(1, localized_tp + localized_fn)
+    loc_f1 = 2 * loc_precision * loc_recall / max(1e-9, loc_precision + loc_recall)
+
+    per_class_metrics = {}
+    for name, counts in per_class.items():
+        precision = counts["tp"] / max(1, counts["tp"] + counts["fp"])
+        recall = counts["tp"] / max(1, counts["tp"] + counts["fn"])
+        f1 = 2 * precision * recall / max(1e-9, precision + recall)
+        per_class_metrics[name] = {"precision": precision, "recall": recall, "f1": f1, **counts}
+
+    overall_tp = sum(c["tp"] for c in per_class.values())
+    overall_fp = sum(c["fp"] for c in per_class.values())
+    overall_fn = sum(c["fn"] for c in per_class.values())
+    class_precision = overall_tp / max(1, overall_tp + overall_fp)
+    class_recall = overall_tp / max(1, overall_tp + overall_fn)
+    class_f1 = 2 * class_precision * class_recall / max(1e-9, class_precision + class_recall)
+
+    return {
+        "localization_precision": loc_precision,
+        "localization_recall": loc_recall,
+        "localization_f1": loc_f1,
+        "mean_iou": float(np.mean(matched_ious)) if matched_ious else 0.0,
+        "localized_tp": float(localized_tp),
+        "localized_fp": float(localized_fp),
+        "localized_fn": float(localized_fn),
+        "class_accuracy_given_localized": class_correct_given_localized / max(1, localized_tp),
+        "class_precision": class_precision,
+        "class_recall": class_recall,
+        "class_f1": class_f1,
+        "per_class": per_class_metrics,
+        "confusion_matched_wrong_class": dict(confusion),
+    }
+
+
+def draw_multiclass_boxes(
+    image_path: Path,
+    boxes: list[tuple[list[float], int, float]],
+    class_names: list[str] = BALL_FAMILY_CLASSES,
+    color: tuple[int, int, int] = (255, 0, 0),
+) -> np.ndarray:
+    image = load_bgr_image(image_path).copy()
+    for (x1, y1, x2, y2), class_idx, conf in boxes:
+        pt1, pt2 = (int(x1), int(y1)), (int(x2), int(y2))
+        cv2.rectangle(image, pt1, pt2, color, 2)
+        label = f"{class_names[class_idx]} {conf:.2f}"
+        cv2.putText(image, label, (pt1[0], max(0, pt1[1] - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 2)
+    return image
