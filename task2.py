@@ -666,9 +666,26 @@ def train_command(args: argparse.Namespace) -> None:
         target_std=std_count,
     )
 
+    _, metrics = evaluate_model(model, val_loader, device, mean_count, std_count, samples=val_samples)
+
     checkpoint_path = Path(args.output)
     save_checkpoint(checkpoint_path, model, args.architecture, args.image_size, metrics, mean_count, std_count, mean_detector, std_detector)
-    print(json.dumps({"checkpoint": str(checkpoint_path), "metrics": metrics}, indent=2))
+
+    report = {
+        "checkpoint": str(checkpoint_path),
+        "architecture": args.architecture,
+        "coco_json": args.coco_json,
+        "images_dir": args.images_dir,
+        "augment_level": args.augment_level,
+        "metrics": metrics,
+    }
+    results_path = Path(args.results_json)
+    results_path.parent.mkdir(parents=True, exist_ok=True)
+    with results_path.open("w", encoding="utf-8") as handle:
+        json.dump(report, handle, indent=2)
+    print(json.dumps(report, indent=2))
+    print(f"\nSaved checkpoint to: {checkpoint_path}")
+    print(f"Saved results to:    {results_path}")
 
 
 def architecture_report(
@@ -728,20 +745,25 @@ def predict_images(
     task1_cache_path: Path,
     task1_debug_dir: Path,
     refresh_task1_cache: bool,
+    needs_detector_count: bool = True,
 ) -> list[int]:
     predictions: list[int] = []
-    detector_cache = ensure_task1_counts(
-        image_paths,
-        cache_path=task1_cache_path,
-        debug_dir=task1_debug_dir,
-        refresh=refresh_task1_cache,
+    detector_cache = (
+        ensure_task1_counts(
+            image_paths,
+            cache_path=task1_cache_path,
+            debug_dir=task1_debug_dir,
+            refresh=refresh_task1_cache,
+        )
+        if needs_detector_count
+        else {}
     )
     model.eval()
     with torch.no_grad():
         for image_path in image_paths:
             image = load_rgb_image(image_path)
             tensor = torch.from_numpy(np.transpose(preprocess_image(image, image_size), (2, 0, 1))).unsqueeze(0)
-            detector_value = float(detector_cache[image_key(image_path)])
+            detector_value = float(detector_cache[image_key(image_path)]) if needs_detector_count else 0.0
             detector_tensor = torch.tensor(
                 [[(detector_value - detector_mean) / max(detector_std, 1e-6)]],
                 dtype=torch.float32,
@@ -777,6 +799,7 @@ def predict_command(args: argparse.Namespace) -> None:
         Path(args.task1_cache),
         Path(args.task1_debug_dir),
         args.refresh_task1_cache,
+        needs_detector_count=checkpoint["architecture"] == "hybrid_cnn",
     )
     results = [
         {"image_path": str(image_path).replace("\\", "/"), "ball_count": int(prediction)}
@@ -799,10 +822,10 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command")
 
     train_parser = subparsers.add_parser("train", help="Train one architecture and save a checkpoint.")
-    train_parser.add_argument("--coco-json", default="new/_annotations.coco.json")
-    train_parser.add_argument("--images-dir", default="development_set")
-    train_parser.add_argument("--architecture", choices=sorted(MODEL_FACTORIES), default="hybrid_cnn")
-    train_parser.add_argument("--output", default="output/task2/hybrid_cnn_ball_count.pt")
+    train_parser.add_argument("--coco-json", default="train_combined/_annotations.coco.json")
+    train_parser.add_argument("--images-dir", default="train_combined")
+    train_parser.add_argument("--architecture", choices=sorted(MODEL_FACTORIES), default="resnet18_global")
+    train_parser.add_argument("--output", default="output/task2/best_count_model.pth")
     train_parser.add_argument("--image-size", type=int, default=160)
     train_parser.add_argument("--batch-size", type=int, default=16)
     train_parser.add_argument("--epochs", type=int, default=30)
@@ -810,7 +833,8 @@ def build_parser() -> argparse.ArgumentParser:
     train_parser.add_argument("--val-ratio", type=float, default=0.2)
     train_parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
     train_parser.add_argument("--use-task1-counts", action="store_true", default=True, help="Use cached Task 1 detector counts as an extra feature.")
-    train_parser.add_argument("--augment-level", choices=AUGMENT_LEVELS, default="light", help="Training augmentation strength: none, light (flip/rotate/brightness), or heavy (adds vertical flip, larger rotation/scale jitter, hue/saturation, noise).")
+    train_parser.add_argument("--augment-level", choices=AUGMENT_LEVELS, default="heavy", help="Training augmentation strength: none, light (flip/rotate/brightness), or heavy (adds vertical flip, larger rotation/scale jitter, hue/saturation, noise).")
+    train_parser.add_argument("--results-json", default="output/task2/results.json", help="Where to write the final metrics report.")
 
     eval_parser = subparsers.add_parser("eval", help="Train/evaluate one or more architectures.")
     eval_parser.add_argument("--coco-json", default="new/_annotations.coco.json")
@@ -826,7 +850,7 @@ def build_parser() -> argparse.ArgumentParser:
     eval_parser.add_argument("--augment-level", choices=AUGMENT_LEVELS, default="light", help="Training augmentation strength: none, light (flip/rotate/brightness), or heavy (adds vertical flip, larger rotation/scale jitter, hue/saturation, noise).")
 
     predict_parser = subparsers.add_parser("predict", help="Run inference from an input JSON list.")
-    predict_parser.add_argument("--model", default="output/task2/hybrid_cnn_ball_count.pt")
+    predict_parser.add_argument("--model", default="output/task2/best_count_model.pth")
     predict_parser.add_argument("--input-json", default="example_json/input.json")
     predict_parser.add_argument("--output-json", default="output/output_task2.json")
 
@@ -839,7 +863,7 @@ def main() -> None:
 
     if not args.command:
         args.command = "predict"
-        args.model = "output/task2/hybrid_cnn_ball_count.pt"
+        args.model = "output/task2/best_count_model.pth"
         args.input_json = "example_json/input.json"
         args.output_json = "output/output_task2.json"
 
