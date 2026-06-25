@@ -51,6 +51,7 @@ MIN_BALL_COUNT = 0.0
 MAX_BALL_COUNT = 16.0
 DEFAULT_TASK1_CACHE = Path("output/task2/task1_count_cache.json")
 DEFAULT_TASK1_DEBUG_DIR = Path("output/task2/task1_count_debug")
+PROJECT_ROOT = Path(__file__).resolve().parent
 
 
 def set_seed(seed: int) -> None:
@@ -64,6 +65,36 @@ def load_rgb_image(image_path: Path) -> np.ndarray:
     if image is None:
         raise ValueError(f"Failed to read image: {image_path}")
     return cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+
+
+def resolve_input_image_path(image_path: Path) -> Path:
+    if image_path.exists():
+        return image_path
+
+    candidate_roots = [
+        PROJECT_ROOT,
+        PROJECT_ROOT / "train",
+        PROJECT_ROOT / "new",
+        PROJECT_ROOT / "train_combined",
+    ]
+    for root in candidate_roots:
+        candidate = root / image_path.name
+        if candidate.exists():
+            return candidate
+
+    stem_prefix = image_path.stem.split(".rf")[0]
+    for root in candidate_roots:
+        matches = sorted(root.glob(f"{stem_prefix}*"))
+        for match in matches:
+            if match.is_file() and match.suffix.lower() in IMAGE_EXTENSIONS:
+                return match
+
+    recursive_matches = sorted(PROJECT_ROOT.rglob(image_path.name))
+    for match in recursive_matches:
+        if match.is_file() and match.suffix.lower() in IMAGE_EXTENSIONS:
+            return match
+
+    raise FileNotFoundError(f"Could not resolve input image path: {image_path}")
 
 
 def crop_table_region(rgb_image: np.ndarray, pad_ratio: float = 0.04) -> np.ndarray:
@@ -775,9 +806,12 @@ def predict_images(
     return predictions
 
 
-def gather_input_images(payload: dict) -> list[Path]:
+def gather_input_images(payload: dict) -> list[tuple[str, Path]]:
     raw_paths = payload.get("image_path") or payload.get("images") or []
-    return [Path(path) for path in raw_paths]
+    return [
+        (str(path).replace("\\", "/"), resolve_input_image_path(Path(path)))
+        for path in raw_paths
+    ]
 
 
 def predict_command(args: argparse.Namespace) -> None:
@@ -786,7 +820,8 @@ def predict_command(args: argparse.Namespace) -> None:
     with Path(args.input_json).open("r", encoding="utf-8") as handle:
         payload = json.load(handle)
 
-    image_paths = gather_input_images(payload)
+    image_entries = gather_input_images(payload)
+    image_paths = [resolved_path for _, resolved_path in image_entries]
     predictions = predict_images(
         model,
         image_paths,
@@ -802,14 +837,18 @@ def predict_command(args: argparse.Namespace) -> None:
         needs_detector_count=checkpoint["architecture"] == "hybrid_cnn",
     )
     results = [
-        {"image_path": str(image_path).replace("\\", "/"), "ball_count": int(prediction)}
-        for image_path, prediction in zip(image_paths, predictions)
+        {
+            "image_path": original_path,
+            "num_balls": int(prediction),
+        }
+        for (original_path, _), prediction in zip(image_entries, predictions)
     ]
 
-    output_payload = {"results": results}
-    with Path(args.output_json).open("w", encoding="utf-8") as handle:
-        json.dump(output_payload, handle, indent=2)
-    print(json.dumps(output_payload, indent=2))
+    output_path = Path(args.output_json)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with output_path.open("w", encoding="utf-8") as handle:
+        json.dump(results, handle, indent=2)
+    print(json.dumps(results, indent=2))
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -850,7 +889,7 @@ def build_parser() -> argparse.ArgumentParser:
     eval_parser.add_argument("--augment-level", choices=AUGMENT_LEVELS, default="light", help="Training augmentation strength: none, light (flip/rotate/brightness), or heavy (adds vertical flip, larger rotation/scale jitter, hue/saturation, noise).")
 
     predict_parser = subparsers.add_parser("predict", help="Run inference from an input JSON list.")
-    predict_parser.add_argument("--model", default="output/task2/best_count_model.pth")
+    predict_parser.add_argument("--model", default="output/task2/hybrid_cnn_ball_count.pt")
     predict_parser.add_argument("--input-json", default="example_json/input.json")
     predict_parser.add_argument("--output-json", default="output/output_task2.json")
 
@@ -863,7 +902,7 @@ def main() -> None:
 
     if not args.command:
         args.command = "predict"
-        args.model = "output/task2/best_count_model.pth"
+        args.model = "output/task2/hybrid_cnn_ball_count.pt"
         args.input_json = "example_json/input.json"
         args.output_json = "output/output_task2.json"
 

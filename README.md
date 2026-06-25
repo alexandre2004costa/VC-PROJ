@@ -42,6 +42,7 @@ Run the Task 2 deep-learning counter:
 ```
 
 By default `task2.py` reads `example_json/input.json`, loads `output/task2/hybrid_cnn_ball_count.pt`, and writes `output/output_task2.json`.
+The exported JSON now matches the Task 1 submission structure, but without the `balls` list: each item contains only `image_path` and `num_balls`.
 
 Run the detailed number/family evaluation:
 
@@ -55,19 +56,24 @@ Run the professor-style metrics:
 .\venv\Scripts\python.exe -X utf8 task1.py professor-metrics --images-dir development_set --coco-json new/_annotations.coco.json --debug-dir eval_output/professor_metrics_development --iou-threshold 0.3 --compare-baseline
 ```
 
-Run the Supreme Task 1 Pipeline (YOLOv8 + ResNet18):
+Run the archived Supreme Task 1 Pipeline (YOLOv8 + ResNet18):
 ```powershell
-.\venv\Scripts\python.exe -X utf8 task1_ultimate.py
+.\venv\Scripts\python.exe -X utf8 support/alt_pipelines/task1_ultimate.py
 ```
 
-Run the Task 2 Global Counting Regressor (Visual Inference):
+Run the archived Task 2 Global Counting Regressor (Visual Inference):
 ```powershell
-.\venv\Scripts\python.exe -X utf8 visualiza_task2.py
+.\venv\Scripts\python.exe -X utf8 support/experiments/visualiza_task2.py
 ```
 
 Run the Task 3 baseline-style table retrieval:
 ```powershell
 .\venv\Scripts\python.exe -X utf8 task3_retrieval.py
+```
+
+Run the quantitative Task 3.2 retrieval evaluation:
+```powershell
+.\venv\Scripts\python.exe -X utf8 task3_retrieval_eval.py
 ```
 
 ## Main Outputs
@@ -147,7 +153,9 @@ Model: `ResNet18` (Feature Regression) trained on the 630 unified dataset images
 ### Main Pipeline
 
 - `task1.py`: self-contained final submission file. It includes view classification, table detection, ball segmentation, ROI feature extraction, ball-number classification, consistency assignment, JSON output, and debug image generation.
-- `task2.py`: self-contained PyTorch counting pipeline for Task 2. It trains from COCO annotations, crops the felt/table region, can reuse cached `task1` detector counts as an extra feature, predicts the total number of visible balls, and exports results in JSON format.
+- `task2.py`: self-contained PyTorch counting pipeline for Task 2. It trains from COCO annotations, crops the felt/table region, can reuse cached `task1` detector counts as an extra feature, predicts the total number of visible balls, and exports results in the required submission JSON format (`image_path` + `num_balls` only).
+- `task3_notebook.ipynb`: main notebook deliverable for Task 3, covering both 3.1 (detection/classification) and 3.2 (retrieval).
+- `task3_utils.py`: shared helpers used by the Task 3 notebook and retrieval scripts.
 
 ### Built-In Modes
 
@@ -160,13 +168,14 @@ Model: `ResNet18` (Feature Regression) trained on the 630 unified dataset images
 - `python task2.py predict ...` or `python task2.py`: run inference for an input JSON list.
 
 
-### Cluster / Deep Learning Pipeline
-- `unifica_dados.py`: Cleans and merges multiple datasets into a unified YOLO-format dataset to fix original label noise.
-- `train_phase2_class.py`: Trains a ResNet18 classifier on YOLO bounding box crops.
-- `train_task2_cnn.py`: Trains a ResNet18 regressor on the entire table image for global ball counting.
-- `sweep_confidence.py`: Runs a hyperparameter sweep to find the exact YOLO confidence threshold that minimizes counting errors.
-- `task1_ultimate.py`: The final Two-Stage Pipeline (YOLOv8 Hunter + ResNet18 Inspector) that achieves near-perfect metrics.
-- `task3_retrieval.py`: Baseline-style retrieval script that warps each table to a canonical top view, builds a compact appearance descriptor, and returns top-5 nearest training tables while filtering same table-group leakage.
+### Support Folder
+- `support/`: archived training scripts, cluster helpers, alternative pipelines, logs, and extra experiments kept out of the root so the submission-facing files stay easier to navigate.
+- `support/experiments/`: auxiliary analysis and experiment scripts such as `visualiza_task2.py`, `sweep_confidence.py`, and dataset-prep helpers.
+- `support/training/`: older or auxiliary training scripts for YOLO, JEPA, classifiers, and count regressors.
+- `support/alt_pipelines/`: archived alternative Task 1 pipelines.
+- `support/cluster/`: cluster launch scripts and SLURM logs.
+- `task3_retrieval.py`: baseline-style retrieval script that warps each table to a canonical top view, builds a compact appearance descriptor, and returns top-5 nearest training tables while filtering same table-group leakage.
+- `task3_retrieval_eval.py`: quantitative Task 3.2 comparison script that evaluates appearance-based retrieval against a layout/coordinate descriptor built from the final Task 3.1 multiclass detector.
 
 ## Deep Learning Evolution & Results
 To improve upon the baseline CV metrics, we deployed a Deep Learning pipeline utilizing the NVIDIA L40S cluster:
@@ -178,7 +187,7 @@ A hyperparameter sweep determined an optimal confidence threshold (0.79), drivin
 After fixing label noise ("GIGO" issue where wooden table dots were annotated as balls), a ResNet18 trained globally on the table achieved a **MAE of 0.40 balls**.
 
 **Task 3 (Table Retrieval):**
-Adapted to the professor baseline by using canonical top-view warping plus nearest-neighbour retrieval over compact table descriptors. The script now reports top-5 matches and excludes same table-group variants (`a/t/f`) from the gallery to avoid leakage.
+Adapted to the professor baseline by using canonical top-view warping plus nearest-neighbour retrieval. The final quantitative comparison shows that a layout/coordinate descriptor built from the Task 3.1 multiclass detector is substantially closer to the ground-truth table-state ranking than the appearance-only baseline.
 
 
 ## Task 2 Snapshot
@@ -199,7 +208,8 @@ The saved default checkpoint uses `hybrid_cnn` because it achieved the best vali
 
 ## Data Folders
 
-- `development_set/`: images used for the current development evaluation.
+- `train/`: main dataset images used across the current project notebooks and scripts.
+- `new/`: additional Roboflow-exported dataset copy used in some evaluation runs.
 - `example_json/`: example JSON input/output structure for the original task format.
 - `output/`: default runtime output folder.
 

@@ -21,7 +21,14 @@ import cv2
 import matplotlib.pyplot as plt
 import numpy as np
 
-from task1 import build_gui_consistent_warp
+from task1 import (
+    build_gui_consistent_warp,
+    detect_ball_numbers,
+    detect_table,
+    order_points_for_warp,
+    resolve_view,
+    warp_destination_for_view,
+)
 
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
@@ -268,11 +275,40 @@ def load_bgr_image(image_path: Path) -> np.ndarray:
     return image
 
 
-def build_top_view(image_path: Path) -> np.ndarray:
+def compute_top_view_transform(
+    image: np.ndarray,
+    width: int = 1000,
+    height: int = 500,
+) -> np.ndarray | None:
+    view = resolve_view(image)
+    table_quad, _, _, _ = detect_table(image.copy())
+    if table_quad is None or len(table_quad) != 4:
+        return None
+
+    src = order_points_for_warp(table_quad, view)
+    dst = warp_destination_for_view(view, width, height)
+    return cv2.getPerspectiveTransform(src, dst)
+
+
+def build_top_view_with_transform(
+    image_path: Path,
+    width: int = 1000,
+    height: int = 500,
+) -> tuple[np.ndarray, np.ndarray | None]:
     image = load_bgr_image(image_path)
+    transform = compute_top_view_transform(image, width=width, height=height)
+    if transform is not None:
+        warped = cv2.warpPerspective(image, transform, (width, height))
+        return warped, transform
+
     warped = build_gui_consistent_warp(image)
-    if warped is None:
-        return cv2.resize(image, (1000, 500), interpolation=cv2.INTER_AREA)
+    if warped is not None:
+        return warped, None
+    return cv2.resize(image, (width, height), interpolation=cv2.INTER_AREA), None
+
+
+def build_top_view(image_path: Path) -> np.ndarray:
+    warped, _ = build_top_view_with_transform(image_path)
     return warped
 
 
@@ -310,6 +346,185 @@ def cosine_distance(vec_a: np.ndarray, vec_b: np.ndarray) -> float:
 
 def build_retrieval_index(cache_map: dict[str, Path]) -> dict[str, np.ndarray]:
     return {name: top_view_descriptor(load_bgr_image(path)) for name, path in cache_map.items()}
+
+
+def project_points_to_top_view(
+    image_path: Path,
+    points_xy: np.ndarray,
+    width: int = 1000,
+    height: int = 500,
+) -> np.ndarray:
+    image = load_bgr_image(image_path)
+    transform = compute_top_view_transform(image, width=width, height=height)
+    if transform is None:
+        image_h, image_w = image.shape[:2]
+        scaled = points_xy.astype(np.float32).copy()
+        scaled[:, 0] = scaled[:, 0] * (width / max(1.0, float(image_w)))
+        scaled[:, 1] = scaled[:, 1] * (height / max(1.0, float(image_h)))
+        return scaled
+
+    reshaped = points_xy.astype(np.float32).reshape(-1, 1, 2)
+    projected = cv2.perspectiveTransform(reshaped, transform).reshape(-1, 2)
+    return projected
+
+
+def _add_point_to_grid(grid: np.ndarray, class_idx: int, x_norm: float, y_norm: float) -> None:
+    rows, cols = grid.shape[1:]
+    gx = float(np.clip(x_norm, 0.0, 1.0)) * max(1, cols - 1)
+    gy = float(np.clip(y_norm, 0.0, 1.0)) * max(1, rows - 1)
+
+    x0 = int(math.floor(gx))
+    y0 = int(math.floor(gy))
+    x1 = min(cols - 1, x0 + 1)
+    y1 = min(rows - 1, y0 + 1)
+    dx = gx - x0
+    dy = gy - y0
+
+    grid[class_idx, y0, x0] += (1.0 - dx) * (1.0 - dy)
+    grid[class_idx, y0, x1] += dx * (1.0 - dy)
+    grid[class_idx, y1, x0] += (1.0 - dx) * dy
+    grid[class_idx, y1, x1] += dx * dy
+
+
+def build_layout_descriptor(
+    image_path: Path,
+    centers_and_classes: list[tuple[float, float, int]],
+    class_count: int = len(BALL_FAMILY_CLASSES),
+    grid_shape: tuple[int, int] = (10, 20),
+    top_view_size: tuple[int, int] = (1000, 500),
+) -> np.ndarray:
+    width, height = top_view_size
+    grid = np.zeros((class_count, grid_shape[0], grid_shape[1]), dtype=np.float32)
+    counts = np.zeros(class_count, dtype=np.float32)
+
+    if centers_and_classes:
+        raw_points = np.array([[cx, cy] for cx, cy, _ in centers_and_classes], dtype=np.float32)
+        projected = project_points_to_top_view(image_path, raw_points, width=width, height=height)
+        for (px, py), (_, _, class_idx) in zip(projected, centers_and_classes):
+            if not (0 <= class_idx < class_count):
+                continue
+            _add_point_to_grid(grid, class_idx, px / max(1.0, width - 1), py / max(1.0, height - 1))
+            counts[class_idx] += 1.0
+
+    total = float(np.sum(counts))
+    if total > 0:
+        counts /= total
+
+    descriptor = np.concatenate([grid.reshape(-1), counts], axis=0).astype(np.float32)
+    norm = float(np.linalg.norm(descriptor))
+    return descriptor / norm if norm > 0 else descriptor
+
+
+def build_layout_index_from_annotations(
+    records: list[ImageRecord],
+    boxes_by_image_id: dict[int, list[tuple[list[float], int]]],
+    class_count: int = len(BALL_FAMILY_CLASSES),
+    grid_shape: tuple[int, int] = (10, 20),
+    top_view_size: tuple[int, int] = (1000, 500),
+) -> dict[str, np.ndarray]:
+    index: dict[str, np.ndarray] = {}
+    for record in records:
+        centers_and_classes = []
+        for bbox, class_idx in boxes_by_image_id.get(record.image_id, []):
+            x, y, w, h = bbox
+            centers_and_classes.append((x + w / 2.0, y + h / 2.0, class_idx))
+        index[record.image_path.name] = build_layout_descriptor(
+            record.image_path,
+            centers_and_classes,
+            class_count=class_count,
+            grid_shape=grid_shape,
+            top_view_size=top_view_size,
+        )
+    return index
+
+
+def collect_task1_layout_predictions(
+    image_paths_by_name: dict[str, Path],
+    cache_json: Path,
+    debug_dir: Path,
+) -> dict[str, dict[str, Any]]:
+    ensure_dir(cache_json.parent)
+    ensure_dir(debug_dir)
+
+    cache: dict[str, dict[str, Any]] = {}
+    if cache_json.exists():
+        with cache_json.open("r", encoding="utf-8") as handle:
+            cache = json.load(handle)
+
+    updated = False
+    for image_name, image_path in sorted(image_paths_by_name.items()):
+        if image_name in cache:
+            continue
+
+        result = detect_ball_numbers(str(image_path), debug_dir=str(debug_dir))
+        cache[image_name] = {
+            "image_path": str(image_path),
+            "balls": [
+                {
+                    "cx": int(ball["cx"]),
+                    "cy": int(ball["cy"]),
+                    "family": str(ball["family"]),
+                }
+                for ball in result["balls"]
+                if str(ball.get("family")) in BALL_FAMILY_CLASSES
+            ],
+        }
+        updated = True
+
+    if updated:
+        with cache_json.open("w", encoding="utf-8") as handle:
+            json.dump(cache, handle, indent=2, sort_keys=True)
+    return cache
+
+
+def build_layout_index_from_task1_cache(
+    task1_cache: dict[str, dict[str, Any]],
+    class_names: list[str] = BALL_FAMILY_CLASSES,
+    grid_shape: tuple[int, int] = (10, 20),
+    top_view_size: tuple[int, int] = (1000, 500),
+) -> dict[str, np.ndarray]:
+    index: dict[str, np.ndarray] = {}
+    for image_name, payload in task1_cache.items():
+        image_path = Path(str(payload["image_path"]))
+        centers_and_classes = []
+        for ball in payload.get("balls", []):
+            family = str(ball.get("family"))
+            if family not in class_names:
+                continue
+            centers_and_classes.append((float(ball["cx"]), float(ball["cy"]), class_names.index(family)))
+        index[image_name] = build_layout_descriptor(
+            image_path,
+            centers_and_classes,
+            class_count=len(class_names),
+            grid_shape=grid_shape,
+            top_view_size=top_view_size,
+        )
+    return index
+
+
+def build_layout_index_from_multiclass_predictions(
+    records: list[ImageRecord],
+    predictions_by_name: dict[str, list[tuple[list[float], int, float]]],
+    class_names: list[str] = BALL_FAMILY_CLASSES,
+    grid_shape: tuple[int, int] = (10, 20),
+    top_view_size: tuple[int, int] = (1000, 500),
+) -> dict[str, np.ndarray]:
+    index: dict[str, np.ndarray] = {}
+    for record in records:
+        centers_and_classes = []
+        for box, class_idx, _ in predictions_by_name.get(record.image_path.name, []):
+            x1, y1, x2, y2 = box
+            if not (0 <= class_idx < len(class_names)):
+                continue
+            centers_and_classes.append(((x1 + x2) / 2.0, (y1 + y2) / 2.0, class_idx))
+        index[record.image_path.name] = build_layout_descriptor(
+            record.image_path,
+            centers_and_classes,
+            class_count=len(class_names),
+            grid_shape=grid_shape,
+            top_view_size=top_view_size,
+        )
+    return index
 
 
 def canonical_table_id(image_name: str) -> str:
@@ -382,6 +597,68 @@ def retrieve_topk_tables(
         ranked.append((train_name, cosine_distance(query_desc, train_desc)))
     ranked.sort(key=lambda item: item[1])
     return ranked[:k]
+
+
+def retrieve_topk_from_index(
+    query_name: str,
+    query_index: dict[str, np.ndarray],
+    gallery_index: dict[str, np.ndarray],
+    k: int = 5,
+) -> list[tuple[str, float]]:
+    if query_name not in query_index:
+        raise KeyError(f"Query descriptor missing for: {query_name}")
+    if not gallery_index:
+        raise ValueError("Retrieval gallery is empty.")
+
+    query_desc = query_index[query_name]
+    ranked = [(gallery_name, cosine_distance(query_desc, gallery_desc)) for gallery_name, gallery_desc in gallery_index.items()]
+    ranked.sort(key=lambda item: item[1])
+    return ranked[:k]
+
+
+def evaluate_retrieval_against_reference(
+    query_index: dict[str, np.ndarray],
+    gallery_index: dict[str, np.ndarray],
+    reference_query_index: dict[str, np.ndarray],
+    reference_gallery_index: dict[str, np.ndarray],
+    topk: int = 5,
+) -> dict[str, float]:
+    query_names = sorted(set(query_index) & set(reference_query_index))
+    if not query_names:
+        raise ValueError("No overlapping queries between candidate and reference indices.")
+
+    best_hit_at_1 = 0.0
+    best_hit_at_k = 0.0
+    topk_overlap = 0.0
+    ref_dist_at_1 = 0.0
+    ref_dist_at_k = 0.0
+    gallery_mean_ref_dist = 0.0
+
+    for query_name in query_names:
+        candidate_ranked = retrieve_topk_from_index(query_name, query_index, gallery_index, k=topk)
+        reference_ranked = retrieve_topk_from_index(query_name, reference_query_index, reference_gallery_index, k=len(reference_gallery_index))
+        reference_dist_by_name = {name: distance for name, distance in reference_ranked}
+        reference_topk_names = [name for name, _ in reference_ranked[:topk]]
+        candidate_topk_names = [name for name, _ in candidate_ranked]
+        reference_best = reference_ranked[0][0]
+
+        best_hit_at_1 += float(candidate_topk_names[0] == reference_best)
+        best_hit_at_k += float(reference_best in candidate_topk_names)
+        topk_overlap += len(set(candidate_topk_names) & set(reference_topk_names)) / max(1, topk)
+        ref_dist_at_1 += reference_dist_by_name[candidate_topk_names[0]]
+        ref_dist_at_k += float(np.mean([reference_dist_by_name[name] for name in candidate_topk_names]))
+        gallery_mean_ref_dist += float(np.mean(list(reference_dist_by_name.values())))
+
+    n_queries = float(len(query_names))
+    return {
+        "queries": n_queries,
+        "best_ref_hit_at_1": best_hit_at_1 / n_queries,
+        f"best_ref_hit_at_{topk}": best_hit_at_k / n_queries,
+        f"top{topk}_reference_overlap": topk_overlap / n_queries,
+        "mean_ref_distance_at_1": ref_dist_at_1 / n_queries,
+        f"mean_ref_distance_at_{topk}": ref_dist_at_k / n_queries,
+        "gallery_mean_ref_distance": gallery_mean_ref_dist / n_queries,
+    }
 
 
 def plot_image_grid(items: list[tuple[str, Path]], cols: int = 2, figsize: tuple[int, int] = (12, 8)) -> None:
