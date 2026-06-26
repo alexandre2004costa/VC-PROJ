@@ -1,146 +1,153 @@
-\documentclass[10pt,a4paper]{article}
-\usepackage[margin=1.6cm]{geometry}
-\usepackage[T1]{fontenc}
-\usepackage[utf8]{inputenc}
-\usepackage{lmodern}
+\documentclass[conference,a4paper]{IEEEtran}
+
+\usepackage{amsmath}
 \usepackage{graphicx}
 \usepackage{booktabs}
-\usepackage{array}
-\usepackage{multirow}
-\usepackage{subcaption}
-\usepackage{hyperref}
-\usepackage{enumitem}
-\usepackage{microtype}
-\usepackage{xcolor}
-\usepackage{pgfplots}
-\pgfplotsset{compat=1.18}
+\usepackage{float}
+\usepackage{url}
 
-\setlength{\parindent}{0pt}
-\setlength{\parskip}{0.3em}
-\setlist[itemize]{leftmargin=1.1em, topsep=0.15em, itemsep=0.1em}
-\captionsetup{font=small}
+\title{Deep Learning for Ball Counting, Detection, and Table-State Retrieval in 8-Ball Pool Images}
 
-\title{\textbf{Computer Vision Project Report}\\Tasks 2 and 3}
-\author{A}
-\date{}
+\author{
+\IEEEauthorblockN{Alexandre Costa, Rafael Corno, Filipa Geraldes}
+\IEEEauthorblockA{
+Faculty of Engineering, University of Porto\\
+Porto, Portugal
+}
+}
 
 \begin{document}
+
 \maketitle
-\vspace{-1.3em}
 
-\textbf{Scope.} This report presents the methodology and main results for Task 2 (ball counting) and Task 3 (ball detection/classification and table-state retrieval) on the 8-ball pool dataset. The focus is on the design choices, the comparison between alternative approaches, and the empirical evidence supporting the final methodological decisions.
+\begin{abstract}
+This work presents deep-learning solutions for three tasks on 8-ball pool images: counting the visible balls, detecting and classifying each ball, and retrieving the most similar table state. For counting, a global \mbox{ResNet18} regressor reaches a mean absolute error (MAE) of 1.44 balls, tying a custom deep CNN while removing any dependency on a hand-tuned detector at inference. For detection and classification, a two-stage YOLOv8 + ResNet18 pipeline obtains a 0.306 ball-count MAE and 0.979 localization F1, outperforming a single multiclass detector on the metric that matters most end-to-end. For retrieval, a layout descriptor built from the detector's predictions tracks the ground-truth table layout far more closely than an appearance-only baseline. Throughout, the emphasis is on a fair, like-for-like comparison of alternatives rather than the optimization of a single isolated metric.
+\end{abstract}
 
-\section*{1. Data and evaluation protocol}
-Two Roboflow collections were used. The primary dataset is \href{https://universe.roboflow.com/bachelorthesis/8-ball-pool-l530o}{\texttt{8-Ball Pool}} (247 images), provided in the assignment; this is the only dataset we ever evaluate on, and all reported metrics (Task 2 and Task 3) are computed exclusively on held-out images from this collection. A second, unrelated collection, \href{https://universe.roboflow.com/nidacorian-protonmail-com/pool-billiard}{\texttt{Pool Billiard}} (a 9-ball dataset, 383 images after remapping), was used \emph{only} to give Task 2's CNN more training examples -- it is mixed into the training split alongside the primary dataset, but never appears in any validation or test split, since it is a different game variant and would not be a meaningful target to perform well on. We refer to these as \texttt{train} and \texttt{train2} respectively in the remainder of this report.
+\section{Introduction}
 
-For Task 2 we count only the ball-related classes \texttt{Black}, \texttt{Cue}, \texttt{Solid}, and \texttt{Striped}; \texttt{Dot} annotations are ignored because they correspond to table markings rather than extra balls. For Task 3 we use a single 80/20 split built directly from \texttt{train/} (247 images, seed 42), because \texttt{new/} contains duplicated source photos exported with different Roboflow suffixes and would therefore be an unreliable held-out set.
+This report addresses three tasks on 8-ball pool images: Task~2, counting the number of visible balls; Task~3.1, detecting each ball and assigning it a class (cue, black, solid, or striped); and Task~3.2, retrieving the most similar table state from the training set under viewpoint variation. Whereas an earlier stage of the project relied on a classical computer vision pipeline, the present work studies learned representations and contrasts them, where possible, against that classical baseline. Previous billiards vision systems rely on color segmentation and shape cues~\cite{mdpi2024}, while more recent approaches explore deep-learning recognition pipelines~\cite{pan2024}; our work follows the latter line.
 
 Given the open-ended nature of the project, particular emphasis is placed on methodological comparison rather than on the optimization of a single isolated metric. Each section therefore contrasts multiple alternatives and justifies the selected approach in light of the observed results.
 
-\section*{2. Task 2: Ball counting}
-\textbf{Objective.} Estimate the total number of visible balls in a single table image.
+Two Roboflow collections were used. The primary dataset, \emph{8-Ball Pool} (247 images)\footnote{\url{https://universe.roboflow.com/bachelorthesis/8-ball-pool-l530o}}, provided in the assignment, is the only dataset we ever evaluate on; all reported metrics are computed exclusively on held-out images from this collection. A second, unrelated collection, \emph{Pool Billiard} (a 9-ball dataset, 383 images after remapping)\footnote{\url{https://universe.roboflow.com/nidacorian-protonmail-com/pool-billiard}}, was used \emph{only} to give the Task~2 counter more training examples; it is mixed into the training split but never appears in any validation or test split, since it is a different game variant and would not be a meaningful evaluation target. We refer to these as \texttt{train} and \texttt{train2} respectively. For Task~2 we count only the ball classes (Black, Cue, Solid, Striped); \texttt{Dot} annotations are ignored, as they correspond to table markings rather than balls. For Task~3 we use a single 80/20 split built directly from \texttt{train} (seed 42), because the alternative \texttt{new} folder contains duplicated source photos re-exported under different suffixes and would be an unreliable held-out set.
 
-\textbf{Methodology.} We formulate Task 2 as image-level regression. Each image is first cropped to the felt/table region using the geometric prior already available in our Task 1 code, then resized and fed to a convolutional regressor. We explored four families of models:
-\begin{itemize}
-    \item \textbf{Tiny CNN:} a lightweight baseline with a small convolutional backbone.
-    \item \textbf{Deep CNN:} a stronger custom backbone with more channels and blocks.
-    \item \textbf{Hybrid CNN:} same image input plus the Task 1 ball-count estimate as an extra scalar feature.
-    \item \textbf{ResNet18 global regressor (selected):} an ImageNet-pretrained \texttt{ResNet18} backbone, fine-tuned end-to-end (not frozen) with its final layer replaced by a single linear unit, trained directly on the table-cropped image with a smooth-L1 loss.
-\end{itemize}
+\section{Task 2: Ball Counting}
 
-All four architectures were retrained under identical conditions on the \texttt{train}/\texttt{train2} split from Section 1, with the same random split and the same evaluation restricted to \texttt{train}, so the comparison is a fair, like-for-like sweep rather than four independently-tuned runs. We also swept three augmentation levels; \emph{heavy} (the best level for the two strongest models) adds, on top of light flipping/rotation/brightness jitter: vertical flips, larger rotation ($\pm20^\circ$) and scale ($0.9$--$1.1\times$) jitter, stronger brightness/contrast jitter ($\pm20\%$), hue/saturation jitter, and occasional Gaussian noise. Each row below reports the best augmentation level found per architecture.
+The objective is to estimate the total number of visible balls in a single image, which we formulate as image-level regression. Each image is first cropped to the felt/table region using the geometric prior from our classical pipeline, then resized and fed to a convolutional regressor. We compared four model families: a lightweight \emph{Tiny CNN}; a stronger custom \emph{Deep CNN} with more channels and blocks; a \emph{Hybrid CNN} that augments the image input with the classical detector's ball-count estimate as an extra scalar feature; and a \emph{ResNet18 global regressor}, an ImageNet-pretrained backbone~\cite{resnet} fine-tuned end-to-end with its final layer replaced by a single linear unit and trained with a smooth-L1 loss.
 
-\begin{center}
-\small
-\begin{tabular}{>{\raggedright\arraybackslash}p{4.0cm} c c c}
+All four architectures were retrained under identical conditions on the \texttt{train}/\texttt{train2} data, with the same random split and evaluation restricted to \texttt{train}, so the comparison is a fair, like-for-like sweep rather than four independently tuned runs. We also swept three augmentation levels; \emph{heavy}---the best level for the two strongest models---adds, on top of light flipping/rotation/brightness jitter: vertical flips, larger rotation ($\pm 20^{\circ}$) and scale ($0.9$--$1.1\times$) jitter, stronger brightness/contrast jitter ($\pm 20\%$), hue/saturation jitter, and occasional Gaussian noise. Table~\ref{tab:task2} reports the best augmentation level per architecture, alongside the classical detector evaluated as a counter on the same held-out split.
+
+\begin{table}[!t]
+\centering
+\caption{Task 2 ball-counting comparison, evaluated on the held-out \texttt{train} split.}
+\label{tab:task2}
+\begin{tabular}{lccc}
 \toprule
-Model & Best augmentation & MAE (balls) & Accuracy (exact) \\
+Model & Best aug. & MAE & Acc. (exact) \\
 \midrule
-Task 1 classical CV (baseline) & -- & 2.63 & 32.7\% \\
+Task 1 classical CV & --- & 2.63 & 32.7\% \\
 \midrule
 Tiny CNN & Light & 1.87 & 18.4\% \\
 Deep CNN & Heavy & 1.44 & 28.6\% \\
 Hybrid CNN & None & 1.57 & \textbf{34.7\%} \\
-ResNet18 global regressor & Heavy & \textbf{1.44} & 30.6\% \\
+ResNet18 (selected) & Heavy & \textbf{1.44} & 30.6\% \\
 \bottomrule
 \end{tabular}
-\end{center}
+\end{table}
 
-\textbf{Discussion.} \texttt{ResNet18} ties \texttt{DeepCNN} for the best MAE (1.439 vs.\ 1.441), but the more informative question is \emph{why} it is the right choice rather than just the marginally-best one. Its ImageNet pretraining gives it strong, general-purpose visual features from the very first epoch, so fine-tuning only has to adapt those features to ball counting rather than learn low-level vision from scratch on a dataset of a few hundred images -- exactly the regime where a custom backbone like \texttt{DeepCNN} or \texttt{TinyCNN} is at a disadvantage. Its residual connections also keep gradients stable through a deeper network than our custom CNNs, which is consistent with \texttt{ResNet18} being one of only two architectures (with \texttt{DeepCNN}) that actually benefits from heavy augmentation: a deeper, pretrained network can absorb harder, more varied training examples without destabilizing, whereas \texttt{TinyCNN} cannot. Finally, \texttt{ResNet18} is a single, self-contained model: unlike \texttt{HybridCNN}, it never depends on Task 1's classical detector at inference time, removing both a runtime cost and a point of failure. Together, this is why \texttt{ResNet18} was selected as the final approach even though, on raw MAE alone, its margin over \texttt{DeepCNN} is small.
+ResNet18 ties the Deep CNN for the best MAE (1.439 vs.\ 1.441), so the more informative question is \emph{why} it is the right choice rather than simply the marginally best one. Its ImageNet pretraining provides strong, general-purpose visual features from the first epoch, so fine-tuning need only adapt them to ball counting rather than learn low-level vision from scratch on a few hundred images---exactly the regime where a custom backbone is at a disadvantage. Its residual connections also keep gradients stable through a deeper network, which is consistent with ResNet18 being one of only two architectures (with the Deep CNN) that actually benefits from heavy augmentation: a deeper, pretrained network can absorb harder, more varied examples without destabilizing, whereas the Tiny CNN cannot. Finally, ResNet18 is self-contained: unlike the Hybrid CNN, it never depends on the classical detector at inference time, removing both a runtime cost and a point of failure.
 
-The classical Task 1 detector -- evaluated as a ball counter on this exact same held-out split -- makes the upgrade concrete. Its exact-match accuracy (32.7\%) is misleadingly close to the CNNs', but its RMSE (4.80) is far worse than any CNN's, because it is prone to occasional catastrophic failures (e.g.\ missing the felt boundary or the whole table under poor lighting) rather than small, graceful errors. Every CNN, even \texttt{TinyCNN}, removes most of that catastrophic-failure mode simply by learning a soft, global mapping from image to count instead of relying on a hand-tuned geometric pipeline; \texttt{ResNet18} pushes this further by also lowering MAE below the classical baseline rather than only making errors smaller in magnitude. This is the central practical upgrade Task 2 represents over Task 1's classical pipeline: not just a better number, but a model that degrades gracefully instead of failing outright.
+The classical detector, evaluated as a counter on this same split, makes the upgrade concrete. Its exact-match accuracy (32.7\%) is misleadingly close to the CNNs', but its RMSE (4.80) is far worse than any CNN's, because it is prone to occasional catastrophic failures (e.g.\ missing the felt boundary under poor lighting) rather than small, graceful errors. Every CNN, even the Tiny CNN, removes most of that failure mode by learning a soft global mapping from image to count instead of relying on a hand-tuned geometric pipeline; ResNet18 goes further by also lowering MAE below the classical baseline. The central practical upgrade is therefore not just a better number, but a model that degrades gracefully instead of failing outright.
 
-\section*{3. Task 3.1: Ball detection and classification}
-\textbf{Objective.} Detect each ball and assign one class among \texttt{Black}, \texttt{Cue}, \texttt{Solid}, and \texttt{Striped}, excluding \texttt{Dot}.
+\section{Task 3: Detection and Retrieval}
 
-\textbf{Compared methodologies.}
-\begin{itemize}
-    \item \textbf{Single multiclass YOLO:} one YOLOv8s predicts position and class in a single forward pass.
-    \item \textbf{Two-stage Hunter + Inspector:} a single-class YOLO localizes generic ball boxes; then a ResNet18 classifies each crop.
-\end{itemize}
+\subsection{Ball Detection and Classification}
 
-This comparison is meaningful because the two-stage system presents the classifier with a localized crop, whereas the multiclass detector must allocate representational capacity to both localization and classification over the full image.
+The objective of Task~3.1 is to detect each ball and assign one of four classes (Black, Cue, Solid, Striped), excluding \texttt{Dot}. We compared two architectures on the same 198/49 train/validation split: a \emph{single multiclass YOLO}, in which one YOLOv8s~\cite{yolov8} predicts position and class in a single forward pass; and a \emph{two-stage Hunter + Inspector}, in which a single-class YOLO localizes generic ball boxes and a ResNet18 then classifies each crop. The comparison is meaningful because the two-stage system presents the classifier with a localized crop, whereas the multiclass detector must allocate representational capacity to both localization and classification over the full image. Fig.~\ref{fig:detection} shows a representative two-stage detection overlay.
 
-\begin{center}
-\small
-\begin{tabular}{>{\raggedright\arraybackslash}p{5.0cm} c c}
+\begin{table}[!t]
+\centering
+\caption{Task 3.1 detection and classification comparison.}
+\label{tab:task31}
+\begin{tabular}{lcc}
 \toprule
-Metric & Single multiclass YOLO & Two-stage Hunter + Inspector \\
+Metric & Multiclass YOLO & Two-stage H+I \\
 \midrule
-Ball-count MAE (lower is better) & 0.4898 & \textbf{0.3061} \\
+Ball-count MAE & 0.4898 & \textbf{0.3061} \\
 Localization F1 & 0.9743 & \textbf{0.9790} \\
-Strict position+class F1 & \textbf{0.9670} & 0.9608 \\
+Strict pos.+class F1 & \textbf{0.9670} & 0.9608 \\
 \midrule
-\hspace{0.5em}-- Black F1 & 0.9670 & 0.9670 \\
-\hspace{0.5em}-- Cue F1 & \textbf{0.9895} & 0.9792 \\
-\hspace{0.5em}-- Solid F1 & \textbf{0.9677} & 0.9662 \\
-\hspace{0.5em}-- Striped F1 & \textbf{0.9613} & 0.9495 \\
+\quad Black F1 & 0.9670 & 0.9670 \\
+\quad Cue F1 & \textbf{0.9895} & 0.9792 \\
+\quad Solid F1 & \textbf{0.9677} & 0.9662 \\
+\quad Striped F1 & \textbf{0.9613} & 0.9495 \\
 \bottomrule
 \end{tabular}
-\end{center}
+\end{table}
 
-\begin{figure}[t]
+\begin{figure}[!t]
 \centering
-\includegraphics[width=0.78\textwidth]{figures/task3_detection_example.jpg}
-\caption{Representative YOLO-based detection overlay for Task 3.1. These localized ball boxes are the basis for both the single-stage detector and the two-stage Hunter + Inspector pipeline.}
+\includegraphics[width=\linewidth]{figures/task3_detection_example.jpg}
+\caption{Representative two-stage detection overlay. The localized ball boxes are the basis for both the single-stage detector and the two-stage pipeline.}
+\label{fig:detection}
 \end{figure}
 
-\textbf{Discussion.} On the metric that matters most end-to-end -- how accurately the system counts balls -- the two-stage Hunter + Inspector is clearly the better model, with 37\% lower MAE (0.306 vs.\ 0.490) and the better localization F1 (0.979 vs.\ 0.974). This is consistent with the per-ball classification: the Inspector classifies a zoomed-in crop rather than sharing capacity with localization over the whole table, which is why it is the model we select for Task 3.1. The one place the single multiclass detector is narrowly ahead is strict position+class F1 (0.967 vs.\ 0.961), driven mostly by Cue and Striped -- a sign that the two-stage Inspector occasionally misclassifies an already-correctly-localized ball, whereas the multiclass model's classification errors more often coincide with weaker localizations that do not affect the count as much. Given that the project's objective is accurate end-to-end ball detection and counting rather than maximizing classification purity in isolation, this trade-off favors the two-stage pipeline overall.
+As shown in Table~\ref{tab:task31}, on the metric that matters most end-to-end---how accurately the system counts balls---the two-stage Hunter + Inspector is clearly the better model, with 37\% lower MAE (0.306 vs.\ 0.490) and the better localization F1 (0.979 vs.\ 0.974). This is consistent with the per-ball results: the Inspector classifies a zoomed-in crop rather than sharing capacity with localization over the whole table. The single multiclass detector is narrowly ahead only on strict position+class F1 (0.967 vs.\ 0.961), driven mostly by Cue and Striped, indicating that the Inspector occasionally misclassifies an already-correctly-localized ball, whereas the multiclass model's classification errors more often coincide with weaker localizations that do not affect the count as much. Since the objective is accurate end-to-end detection and counting rather than classification purity in isolation, the trade-off favors the two-stage pipeline overall.
 
-\section*{4. Task 3.2: Table-state retrieval}
-\textbf{Objective.} Retrieve the most similar pool-table state from the training set under viewpoint variation.
+\subsection{Table-State Retrieval}
 
-\textbf{Methodology.} We first warp every table to a canonical top view using the geometric pipeline already developed in Task 1. This step is necessary, not cosmetic: a translation-invariance sanity check (comparing a query against a 5-pixel-shifted copy of itself) showed that raw appearance metrics (MSE, SSIM) and even a small autoencoder all rank an unrelated table as more similar than the shifted copy, and only representations built on the warped top view avoid this failure. On top of the warp, we compared two descriptors:
-\begin{itemize}
-    \item \textbf{Appearance baseline:} HSV histogram + downsampled grayscale descriptor on the warped top-view image.
-    \item \textbf{Layout descriptor (selected):} use the final Task 3.1 multiclass detector to estimate ball centers and families, project those centers to top-view coordinates, and build a class-aware spatial descriptor.
-\end{itemize}
+The objective of Task~3.2 is to retrieve the most similar table state from the training set under viewpoint variation. We first warp every table to a canonical top view using the geometric pipeline from Task~1. This step is necessary, not cosmetic: a translation-invariance sanity check---comparing a query against a 5-pixel-shifted copy of itself---showed that raw appearance metrics (MSE, SSIM) and even a small autoencoder rank an unrelated table as more similar than the shifted copy, and only representations built on the warped top view avoid this failure. On the warped image we then compared two descriptors: an \emph{appearance baseline} (HSV histogram plus downsampled grayscale), and a \emph{layout descriptor} that uses the final Task~3.1 multiclass detector to estimate ball centers and families, projects those centers to top-view coordinates, and builds a class-aware spatial descriptor.
 
-As no official quantitative retrieval metric is prescribed, we built an auxiliary benchmark: for each query, a \emph{reference ranking} is computed from the ground-truth top-view ball layout, and each method's retrieved ranking is compared against it. This reference is itself layout-based, so it favors layout-derived descriptors somewhat by construction; the comparison mainly tests whether the Task 3.1 detector's \emph{predicted} layout is accurate enough to approximate the ground-truth one, rather than proving layout is inherently a better similarity notion than appearance.
+As no official quantitative retrieval metric is prescribed, we built an auxiliary benchmark: for each query, a reference ranking is computed from the ground-truth top-view ball layout, and each method's retrieved ranking is compared against it. This reference is itself layout-based, so it favors layout-derived descriptors somewhat by construction; the comparison therefore mainly tests whether the detector's \emph{predicted} layout is accurate enough to approximate the ground-truth one, rather than proving that layout is inherently a better similarity notion than appearance. Results are reported in Table~\ref{tab:task32}, and a qualitative example is shown in Fig.~\ref{fig:retrieval}.
 
-\begin{center}
-\small
-\begin{tabular}{>{\raggedright\arraybackslash}p{5.2cm} c c c}
+\begin{table}[!t]
+\centering
+\caption{Task 3.2 retrieval against a ground-truth layout reference.}
+\label{tab:task32}
+\begin{tabular}{lccc}
 \toprule
-Method & Best-ref Hit@1 & Best-ref Hit@5 & Top-5 overlap \\
+Method & Hit@1 & Hit@5 & Top-5 overlap \\
 \midrule
-Appearance top-view descriptor & 0.0816 & 0.2041 & 0.1306 \\
-Task 3.1 multiclass layout descriptor & \textbf{0.5306} & \textbf{0.7755} & \textbf{0.4939} \\
+Appearance descriptor & 0.0816 & 0.2041 & 0.1306 \\
+Layout descriptor & \textbf{0.5306} & \textbf{0.7755} & \textbf{0.4939} \\
 \bottomrule
 \end{tabular}
-\end{center}
+\end{table}
 
-\begin{figure}[t]
+\begin{figure}[!t]
 \centering
-\includegraphics[width=\textwidth]{figures/task3_retrieval_example.jpg}
-\caption{Example qualitative retrieval result for the selected layout-based descriptor. After top-view normalization, the retrieved tables are similar mainly in ball arrangement rather than in raw camera viewpoint.}
+\includegraphics[width=\linewidth]{figures/task3_retrieval_example.jpg}
+\caption{Qualitative retrieval result for the layout descriptor. After top-view normalization, the retrieved tables are similar mainly in ball arrangement rather than in raw camera viewpoint.}
+\label{fig:retrieval}
 \end{figure}
 
-\textbf{Discussion.} The layout descriptor raises Best-ref Hit@1 from 0.0816 to 0.5306 and Hit@5 from 0.2041 to 0.7755 -- a large gain, but an expected one given that the reference ranking is itself layout-based. The more informative reading is that the Task 3.1 detector's predictions are reliable enough to closely track the true ball layout, which is precisely what makes this descriptor usable in deployment, where ground truth is not available at retrieval time. The appearance descriptor remains a reasonable fallback when no detector is available, but it stays sensitive to lighting, felt color, and other broadcast-specific factors that the layout descriptor is invariant to by design.
+The layout descriptor raises Hit@1 from 0.0816 to 0.5306 and Hit@5 from 0.2041 to 0.7755---a large gain, but an expected one given that the reference ranking is itself layout-based. The more informative reading is that the detector's predictions are reliable enough to closely track the true ball layout, which is precisely what makes this descriptor usable in deployment, where ground truth is not available at retrieval time. The appearance descriptor remains a reasonable fallback when no detector is available, but it stays sensitive to lighting, felt color, and other broadcast-specific factors to which the layout descriptor is invariant by design.
 
-\section*{5. Conclusion}
-The final methodology combines a deep global regressor for Task 2 with geometry-aware, detector-driven representations for Task 3. For Task 2, once all architectures are compared under the same data and evaluation protocol, label quality matters more than the choice of CNN: \texttt{ResNet18} and \texttt{DeepCNN} are statistically tied, and even the lightweight \texttt{TinyCNN} is within 0.4 balls of the best model -- the global regressor was selected mainly for not depending on Task 1's detector at inference time, not for a large accuracy gap. For Task 3.1, the two-stage Hunter + Inspector pipeline is the better overall model, with both lower ball-count MAE and better localization, at the cost of a marginally lower strict per-ball classification score. For Task 3.2, the gain comes from using the Task 3.1 detector's predicted ball layout instead of raw appearance -- a result that is partly expected given how the benchmark is defined, but still shows the detector's predictions are accurate enough to be useful for retrieval without ground truth.
+\section{Conclusion}
 
-Overall, the project evolved from appearance-heavy baselines toward representations that more faithfully capture the underlying scene structure, which is also the main reason for the final performance gains.
+The final methodology combines a deep global regressor for Task~2 with detector-driven representations for Task~3. For Task~2, once all architectures are compared under the same protocol, label quality and pretraining matter more than the choice of custom CNN: ResNet18 and the Deep CNN are statistically tied, and even the Tiny CNN is within 0.4 balls of the best model; ResNet18 was selected mainly for needing no detector at inference. For Task~3.1, the two-stage Hunter + Inspector pipeline is the better overall model, with both lower ball-count MAE and better localization, at the cost of a marginally lower strict per-ball classification score. For Task~3.2, using the detector's predicted ball layout instead of raw appearance yields the strongest retrieval, a result that is partly expected given how the benchmark is defined but still shows the predictions are accurate enough to be useful without ground truth. Overall, the project evolved from appearance-heavy, hand-tuned baselines toward representations that more faithfully capture the underlying scene structure, which is the main reason for the final performance gains.
+
+\section*{Acknowledgment}
+
+AI assistance was used for drafting support and code inspection; the final work was reviewed by the authors.
+
+{\footnotesize
+\begin{thebibliography}{1}
+
+\bibitem{pan2024}
+W. Pan, D. Zhu, J. Wang, and H. Zhu, ``Effective recognition design in 8-ball billiards vision systems for training purposes based on Xception network modified by improved Chaos African Vulture Optimizer,'' \emph{Scientific Reports}, vol. 14, Art. no. 13914, 2024.
+
+\bibitem{mdpi2024}
+``Ball detection and tracking in billiards using classical computer vision techniques,'' \emph{Computers}, vol. 14, no. 9, 2024.
+
+\bibitem{resnet}
+K. He, X. Zhang, S. Ren, and J. Sun, ``Deep residual learning for image recognition,'' in \emph{Proc. IEEE Conf. Computer Vision and Pattern Recognition (CVPR)}, 2016, pp. 770--778.
+
+\bibitem{yolov8}
+G. Jocher, A. Chaurasia, and J. Qiu, ``Ultralytics YOLOv8,'' 2023. [Online]. Available: \url{https://github.com/ultralytics/ultralytics}
+
+\end{thebibliography}
+}
 
 \end{document}
