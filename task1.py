@@ -3298,9 +3298,9 @@ def summarize_ball_roi(roi):
         return None
 
     hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
-    lab = cv2.cvtColor(roi, cv2.COLOR_BGR2LAB) # NOVO: Espaço LAB
-    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY) # NOVO
-    edges = cv2.Canny(gray, 40, 120) # NOVO: Arestas
+    lab = cv2.cvtColor(roi, cv2.COLOR_BGR2LAB)  # LAB color space
+    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+    edges = cv2.Canny(gray, 40, 120)  # Edge cue for striped vs solid reasoning
 
     region_data = {}
     masks = {
@@ -3581,10 +3581,10 @@ def classify_solid_striped(features):
 
     edge_dens = features.get("edge_density", 0.0)
     
-    # Se tem muitas arestas, forçamos Striped
+    # Strong edge density usually indicates a striped ball.
     if edge_dens > STRIPED_EDGE_THRESHOLD:
         return "Striped", min(1.0, confidence + 0.3), score + 2.0
-    # Se for super lisa (quase sem arestas), forçamos Solid
+    # Very smooth crops are more likely to be solid balls.
     elif edge_dens < SOLID_EDGE_THRESHOLD:
         return "Solid", min(1.0, confidence + 0.3), score - 2.0
 
