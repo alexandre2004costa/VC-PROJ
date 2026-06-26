@@ -1,0 +1,1 @@
+..\..\venv\Scripts\python.exe task2.py --cpu --input-json ..\..\example_json\input.json --output-json output_task2.json

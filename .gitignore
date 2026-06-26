@@ -12,3 +12,4 @@ train
 train_combineddatasets/folde.zip
 runs
 train_combined
+submission/task2/_task1_debug/*
