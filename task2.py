@@ -1,18 +1,21 @@
 """Task 2: deep-learning billiard-ball counting.
 
-This script trains/evaluates a CNN regressor that predicts the total number of
-balls visible on the table and can export predictions in JSON format for a list
-of input images.
+Self-contained, single-file pipeline: it trains/evaluates a CNN regressor that
+predicts the total number of visible balls on a table, and runs inference on one
+or more images, returning JSON of ``{"image": ..., "num_balls": ...}``. It has no
+dependency on any other project file.
+
+Inference example:
+
+    python task2.py predict path/to/image.jpg another.png
+    python task2.py predict path/to/folder --output-json out.json
 """
 
 from __future__ import annotations
 
 import argparse
-import contextlib
-import io
 import json
 import math
-import os
 import random
 from dataclasses import dataclass
 from pathlib import Path
@@ -25,33 +28,75 @@ from torch import nn
 from torch.utils.data import DataLoader, Dataset
 from torchvision import models as tv_models
 
-from task1 import (
-    AREA_MAX,
-    AREA_MIN,
-    ASPECT_MAX,
-    ASPECT_MIN,
-    CIRCULARITY_MIN,
-    DARK_S_MAX,
-    DARK_V_MAX,
-    ERODE_TABLE,
-    FELT_H_MARGIN,
-    FELT_S_MARGIN,
-    FELT_V_MARGIN,
-    MORPH_KERNEL,
-    build_felt_mask,
-    largest_contour,
-    process_image,
-)
-
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 DEFAULT_SEED = 42
 COUNTED_CATEGORY_NAMES = {"Black", "Cue", "Solid", "Striped"}
 MIN_BALL_COUNT = 0.0
 MAX_BALL_COUNT = 16.0
-DEFAULT_TASK1_CACHE = Path("output/task2/task1_count_cache.json")
-DEFAULT_TASK1_DEBUG_DIR = Path("output/task2/task1_count_debug")
+DEFAULT_DETECTOR_CACHE = Path("output/task2/detector_count_cache.json")
 PROJECT_ROOT = Path(__file__).resolve().parent
+
+
+# --- Self-contained table/felt utilities (inlined so this script has no task1 dependency) ---
+FELT_HSV_RANGES = (
+    (np.array([80, 35, 45]), np.array([112, 255, 255])),   # blue felt
+    (np.array([35, 35, 45]), np.array([85, 255, 255])),    # green felt
+    (np.array([113, 35, 45]), np.array([150, 255, 255])),  # purple felt
+)
+
+
+def largest_contour(mask: np.ndarray):
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        return None
+    return max(contours, key=cv2.contourArea)
+
+
+def build_felt_mask(image: np.ndarray) -> np.ndarray | None:
+    """Segment the playing-felt region by trying blue/green/purple HSV ranges and
+    keeping whichever yields the largest connected region."""
+    hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+    kernel = np.ones((9, 9), np.uint8)
+    best_mask = None
+    best_area = -1.0
+    for lower, upper in FELT_HSV_RANGES:
+        mask = cv2.inRange(hsv, lower, upper)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel, iterations=2)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel, iterations=1)
+        contour = largest_contour(mask)
+        area = cv2.contourArea(contour) if contour is not None else 0.0
+        if area > best_area:
+            best_area = area
+            best_mask = mask
+    return best_mask
+
+
+def estimate_ball_count(image_path: Path) -> int:
+    """Lightweight classical ball-count prior: count size-filtered non-felt blobs
+    inside the detected table region. Used only as the extra scalar feature for the
+    ``hybrid_cnn`` architecture; the selected ResNet18 model ignores it entirely."""
+    bgr = cv2.imread(str(image_path), cv2.IMREAD_COLOR)
+    if bgr is None:
+        return 0
+    felt = build_felt_mask(bgr)
+    if felt is None:
+        return 0
+    table = largest_contour(felt)
+    if table is None:
+        return 0
+    table_mask = np.zeros(felt.shape, dtype=np.uint8)
+    cv2.drawContours(table_mask, [table], -1, 255, thickness=cv2.FILLED)
+    table_mask = cv2.erode(table_mask, np.ones((9, 9), np.uint8), iterations=1)
+    table_area = float(cv2.countNonZero(table_mask))
+    if table_area <= 0:
+        return 0
+    candidates = cv2.bitwise_and(cv2.bitwise_not(felt), table_mask)
+    candidates = cv2.morphologyEx(candidates, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8), iterations=1)
+    contours, _ = cv2.findContours(candidates, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    min_area, max_area = table_area * 0.0008, table_area * 0.05
+    count = sum(1 for c in contours if min_area <= cv2.contourArea(c) <= max_area)
+    return int(min(count, int(MAX_BALL_COUNT)))
 
 
 def set_seed(seed: int) -> None:
@@ -345,28 +390,7 @@ def image_key(path: Path) -> str:
     return str(path.resolve()).replace("\\", "/")
 
 
-def resolve_task1_detector_count(image_path: Path, debug_dir: Path) -> int:
-    with contextlib.redirect_stdout(io.StringIO()):
-        result = process_image(
-            str(image_path),
-            str(debug_dir),
-            felt_h_margin=FELT_H_MARGIN,
-            felt_s_margin=FELT_S_MARGIN,
-            felt_v_margin=FELT_V_MARGIN,
-            dark_s_max=DARK_S_MAX,
-            dark_v_max=DARK_V_MAX,
-            erode_table=ERODE_TABLE,
-            morph_kernel=MORPH_KERNEL,
-            area_min=AREA_MIN,
-            area_max=AREA_MAX,
-            circularity_min=CIRCULARITY_MIN,
-            aspect_min=ASPECT_MIN,
-            aspect_max=ASPECT_MAX,
-        )
-    return int(result["num_balls"])
-
-
-def load_task1_count_cache(cache_path: Path) -> dict[str, int]:
+def load_detector_count_cache(cache_path: Path) -> dict[str, int]:
     if not cache_path.exists():
         return {}
     with cache_path.open("r", encoding="utf-8") as handle:
@@ -374,39 +398,36 @@ def load_task1_count_cache(cache_path: Path) -> dict[str, int]:
     return {str(key): int(value) for key, value in payload.items()}
 
 
-def save_task1_count_cache(cache_path: Path, cache: dict[str, int]) -> None:
+def save_detector_count_cache(cache_path: Path, cache: dict[str, int]) -> None:
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     with cache_path.open("w", encoding="utf-8") as handle:
         json.dump(cache, handle, indent=2, sort_keys=True)
 
 
-def ensure_task1_counts(
+def ensure_detector_counts(
     image_paths: list[Path],
     cache_path: Path,
-    debug_dir: Path,
     refresh: bool = False,
 ) -> dict[str, int]:
-    cache = {} if refresh else load_task1_count_cache(cache_path)
-    debug_dir.mkdir(parents=True, exist_ok=True)
+    cache = {} if refresh else load_detector_count_cache(cache_path)
     changed = False
     for image_path in image_paths:
         key = image_key(image_path)
         if key in cache:
             continue
-        cache[key] = resolve_task1_detector_count(image_path, debug_dir)
+        cache[key] = estimate_ball_count(image_path)
         changed = True
     if changed or refresh:
-        save_task1_count_cache(cache_path, cache)
+        save_detector_count_cache(cache_path, cache)
     return cache
 
 
 def read_coco_counts(
     coco_json: Path,
     images_dir: Path,
-    include_task1_counts: bool = False,
-    task1_cache_path: Path = DEFAULT_TASK1_CACHE,
-    task1_debug_dir: Path = DEFAULT_TASK1_DEBUG_DIR,
-    refresh_task1_cache: bool = False,
+    include_detector_counts: bool = False,
+    detector_cache_path: Path = DEFAULT_DETECTOR_CACHE,
+    refresh_detector_cache: bool = False,
 ) -> list[Sample]:
     with coco_json.open("r", encoding="utf-8") as handle:
         payload = json.load(handle)
@@ -442,12 +463,11 @@ def read_coco_counts(
         source = image_info.get("extra", {}).get("source", "unknown")
         samples.append(Sample(image_path=image_path, count=float(counts_by_image_id.get(image_id, 0)), source=source))
 
-    if include_task1_counts:
-        detector_cache = ensure_task1_counts(
+    if include_detector_counts:
+        detector_cache = ensure_detector_counts(
             image_paths_for_cache,
-            cache_path=task1_cache_path,
-            debug_dir=task1_debug_dir,
-            refresh=refresh_task1_cache,
+            cache_path=detector_cache_path,
+            refresh=refresh_detector_cache,
         )
         samples = [
             Sample(
@@ -674,10 +694,9 @@ def train_command(args: argparse.Namespace) -> None:
     samples = read_coco_counts(
         Path(args.coco_json),
         Path(args.images_dir),
-        include_task1_counts=args.use_task1_counts,
-        task1_cache_path=Path(args.task1_cache),
-        task1_debug_dir=Path(args.task1_debug_dir),
-        refresh_task1_cache=args.refresh_task1_cache,
+        include_detector_counts=args.use_detector_counts,
+        detector_cache_path=Path(args.detector_cache),
+        refresh_detector_cache=args.refresh_detector_cache,
     )
     train_samples, val_samples = split_samples_by_source(samples, val_ratio=args.val_ratio, seed=args.seed)
     mean_count, std_count = target_stats(train_samples)
@@ -754,10 +773,9 @@ def eval_command(args: argparse.Namespace) -> None:
     samples = read_coco_counts(
         Path(args.coco_json),
         Path(args.images_dir),
-        include_task1_counts=args.use_task1_counts,
-        task1_cache_path=Path(args.task1_cache),
-        task1_debug_dir=Path(args.task1_debug_dir),
-        refresh_task1_cache=args.refresh_task1_cache,
+        include_detector_counts=args.use_detector_counts,
+        detector_cache_path=Path(args.detector_cache),
+        refresh_detector_cache=args.refresh_detector_cache,
     )
     architectures = list(MODEL_FACTORIES) if args.architecture == "all" else [args.architecture]
     results = architecture_report(architectures, samples, args, device)
@@ -773,19 +791,13 @@ def predict_images(
     target_std: float,
     detector_mean: float,
     detector_std: float,
-    task1_cache_path: Path,
-    task1_debug_dir: Path,
-    refresh_task1_cache: bool,
+    detector_cache_path: Path,
+    refresh_detector_cache: bool,
     needs_detector_count: bool = True,
 ) -> list[int]:
     predictions: list[int] = []
     detector_cache = (
-        ensure_task1_counts(
-            image_paths,
-            cache_path=task1_cache_path,
-            debug_dir=task1_debug_dir,
-            refresh=refresh_task1_cache,
-        )
+        ensure_detector_counts(image_paths, cache_path=detector_cache_path, refresh=refresh_detector_cache)
         if needs_detector_count
         else {}
     )
@@ -806,57 +818,69 @@ def predict_images(
     return predictions
 
 
-def gather_input_images(payload: dict) -> list[tuple[str, Path]]:
-    raw_paths = payload.get("image_path") or payload.get("images") or []
-    return [
-        (str(path).replace("\\", "/"), resolve_input_image_path(Path(path)))
-        for path in raw_paths
-    ]
+def collect_input_images(args: argparse.Namespace) -> list[tuple[str, Path]]:
+    """Build a list of (display_name, resolved_path) from positional image/folder
+    arguments and/or an optional --input-json with an ``image_path``/``images`` list."""
+    entries: list[tuple[str, Path]] = []
+    for raw in getattr(args, "images", None) or []:
+        path = Path(raw)
+        if path.is_dir():
+            for child in sorted(path.iterdir()):
+                if child.suffix.lower() in IMAGE_EXTENSIONS:
+                    entries.append((str(child).replace("\\", "/"), child))
+        else:
+            entries.append((str(raw).replace("\\", "/"), resolve_input_image_path(path)))
+    if getattr(args, "input_json", None):
+        with Path(args.input_json).open("r", encoding="utf-8") as handle:
+            payload = json.load(handle)
+        for raw in payload.get("image_path") or payload.get("images") or []:
+            entries.append((str(raw).replace("\\", "/"), resolve_input_image_path(Path(raw))))
+    return entries
 
 
 def predict_command(args: argparse.Namespace) -> None:
     device = torch.device("cuda" if torch.cuda.is_available() and not args.cpu else "cpu")
     model, checkpoint = load_checkpoint(Path(args.model), device)
-    with Path(args.input_json).open("r", encoding="utf-8") as handle:
-        payload = json.load(handle)
 
-    image_entries = gather_input_images(payload)
-    image_paths = [resolved_path for _, resolved_path in image_entries]
+    image_entries = collect_input_images(args)
+    if not image_entries:
+        raise SystemExit(
+            "No input images. Pass one or more image files / folders, e.g.\n"
+            "    python task2.py predict img1.jpg img2.jpg\n"
+            "or provide --input-json with an 'image_path' list."
+        )
+
     predictions = predict_images(
         model,
-        image_paths,
+        [resolved_path for _, resolved_path in image_entries],
         int(checkpoint["image_size"]),
         device,
         float(checkpoint.get("target_mean", 0.0)),
         float(checkpoint.get("target_std", 1.0)),
         float(checkpoint.get("detector_mean", 0.0)),
         float(checkpoint.get("detector_std", 1.0)),
-        Path(args.task1_cache),
-        Path(args.task1_debug_dir),
-        args.refresh_task1_cache,
+        Path(args.detector_cache),
+        args.refresh_detector_cache,
         needs_detector_count=checkpoint["architecture"] == "hybrid_cnn",
     )
     results = [
-        {
-            "image_path": original_path,
-            "num_balls": int(prediction),
-        }
+        {"image": original_path, "num_balls": int(prediction)}
         for (original_path, _), prediction in zip(image_entries, predictions)
     ]
 
-    output_path = Path(args.output_json)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    with output_path.open("w", encoding="utf-8") as handle:
-        json.dump(results, handle, indent=2)
+    if getattr(args, "output_json", None):
+        output_path = Path(args.output_json)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        with output_path.open("w", encoding="utf-8") as handle:
+            json.dump(results, handle, indent=2)
     print(json.dumps(results, indent=2))
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Task 2 CNN ball-counting pipeline.")
     parser.add_argument("--cpu", action="store_true", help="Force CPU even if CUDA is available.")
-    parser.add_argument("--task1-cache", default=str(DEFAULT_TASK1_CACHE), help="JSON cache for Task 1 detector counts.")
-    parser.add_argument("--task1-debug-dir", default=str(DEFAULT_TASK1_DEBUG_DIR), help="Debug folder used while caching Task 1 detector counts.")
-    parser.add_argument("--refresh-task1-cache", action="store_true", help="Recompute cached Task 1 detector counts.")
+    parser.add_argument("--detector-cache", default=str(DEFAULT_DETECTOR_CACHE), help="JSON cache for the built-in classical ball-count prior (only used by hybrid_cnn).")
+    parser.add_argument("--refresh-detector-cache", action="store_true", help="Recompute the cached classical ball-count prior.")
 
     subparsers = parser.add_subparsers(dest="command")
 
@@ -871,7 +895,7 @@ def build_parser() -> argparse.ArgumentParser:
     train_parser.add_argument("--learning-rate", type=float, default=1e-3)
     train_parser.add_argument("--val-ratio", type=float, default=0.2)
     train_parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
-    train_parser.add_argument("--use-task1-counts", action="store_true", default=True, help="Use cached Task 1 detector counts as an extra feature.")
+    train_parser.add_argument("--use-detector-counts", action="store_true", default=True, help="Use the built-in classical ball-count prior as an extra feature (only affects hybrid_cnn).")
     train_parser.add_argument("--augment-level", choices=AUGMENT_LEVELS, default="heavy", help="Training augmentation strength: none, light (flip/rotate/brightness), or heavy (adds vertical flip, larger rotation/scale jitter, hue/saturation, noise).")
     train_parser.add_argument("--results-json", default="output/task2/results.json", help="Where to write the final metrics report.")
 
@@ -885,13 +909,14 @@ def build_parser() -> argparse.ArgumentParser:
     eval_parser.add_argument("--learning-rate", type=float, default=1e-3)
     eval_parser.add_argument("--val-ratio", type=float, default=0.2)
     eval_parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
-    eval_parser.add_argument("--use-task1-counts", action="store_true", default=True, help="Use cached Task 1 detector counts as an extra feature.")
+    eval_parser.add_argument("--use-detector-counts", action="store_true", default=True, help="Use the built-in classical ball-count prior as an extra feature (only affects hybrid_cnn).")
     eval_parser.add_argument("--augment-level", choices=AUGMENT_LEVELS, default="light", help="Training augmentation strength: none, light (flip/rotate/brightness), or heavy (adds vertical flip, larger rotation/scale jitter, hue/saturation, noise).")
 
-    predict_parser = subparsers.add_parser("predict", help="Run inference from an input JSON list.")
-    predict_parser.add_argument("--model", default="output/task2/hybrid_cnn_ball_count.pt")
-    predict_parser.add_argument("--input-json", default="example_json/input.json")
-    predict_parser.add_argument("--output-json", default="output/output_task2.json")
+    predict_parser = subparsers.add_parser("predict", help="Predict the ball count for one or more images.")
+    predict_parser.add_argument("images", nargs="*", help="Image file(s) or folder(s) to count balls in.")
+    predict_parser.add_argument("--model", default="output/task2/best_count_model.pth", help="Trained checkpoint to use.")
+    predict_parser.add_argument("--input-json", default=None, help="Optional JSON file with an 'image_path' (or 'images') list, as an alternative/addition to positional images.")
+    predict_parser.add_argument("--output-json", default=None, help="Optional path to also write the JSON result to.")
 
     return parser
 
@@ -901,9 +926,12 @@ def main() -> None:
     args = parser.parse_args()
 
     if not args.command:
+        # Default: predict. Use example_json/input.json if present, else show usage.
         args.command = "predict"
-        args.model = "output/task2/hybrid_cnn_ball_count.pt"
-        args.input_json = "example_json/input.json"
+        args.model = "output/task2/best_count_model.pth"
+        args.images = []
+        default_input = Path("example_json/input.json")
+        args.input_json = str(default_input) if default_input.exists() else None
         args.output_json = "output/output_task2.json"
 
     if args.command == "train":
