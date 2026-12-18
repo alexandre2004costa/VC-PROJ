@@ -1,0 +1,11 @@
+# Caminho absoluto ou relativo para a pasta unificada
+path: datasets/yolo_unified
+
+# As pastas de treino e validação geradas pelo script
+train: train/images
+val: valid/images
+test: test/images
+
+# Apenas 1 classe!
+nc: 1
+names: ['bola']

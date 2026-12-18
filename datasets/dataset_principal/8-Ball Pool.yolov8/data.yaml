@@ -1,0 +1,13 @@
+train: ../train/images
+val: ../valid/images
+test: ../test/images
+
+nc: 5
+names: ['Black', 'Cue', 'Dot', 'Solid', 'Striped']
+
+roboflow:
+  workspace: rafaels-workspace-szpuo
+  project: 8-ball-pool-l530o-lst3y
+  version: dataset
+  license: CC BY 4.0
+  url: https://universe.roboflow.com/rafaels-workspace-szpuo/8-ball-pool-l530o-lst3y/dataset/dataset

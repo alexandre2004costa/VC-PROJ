@@ -1,3 +1,9 @@
-opencv-python
+# OpenCV 5 changed the output shape of HoughLinesP, which task1.py relies on.
+opencv-python<5
 numpy
 matplotlib
+pandas
+Pillow
+torch
+torchvision
+ultralytics

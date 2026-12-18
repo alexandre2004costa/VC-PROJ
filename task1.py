@@ -44,16 +44,32 @@ CONTOUR_REFINED_TO_GUIDE_AREA_RATIO_MAX = 1.12
 STRIPED_EDGE_THRESHOLD = 0.32999944453299823
 SOLID_EDGE_THRESHOLD = 0.022851233514670236
 
-def build_felt_mask(image):
-    # A mesa do dataset tem felt azul. Isolamos primeiro esses tons para
-    # tornar a geometria da mesa mais estável.
-    hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
-    mask = cv2.inRange(hsv, np.array([80, 35, 45]), np.array([112, 255, 255]))
+# A maioria das mesas do dataset tem felt azul, mas algumas usam verde ou
+# roxo. Tentamos cada faixa de cor e mantemos a que isola a maior regiao
+# contigua, assumindo que essa regiao corresponde ao pano da mesa.
+FELT_HSV_RANGES = (
+    (np.array([80, 35, 45]), np.array([112, 255, 255])),   # azul
+    (np.array([35, 35, 45]), np.array([85, 255, 255])),    # verde
+    (np.array([113, 35, 45]), np.array([150, 255, 255])),  # roxo
+)
 
+
+def build_felt_mask(image):
+    hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
     kernel = np.ones((9, 9), np.uint8)
-    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel, iterations=2)
-    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel, iterations=1)
-    return mask
+
+    best_mask = None
+    best_area = -1
+    for lower, upper in FELT_HSV_RANGES:
+        mask = cv2.inRange(hsv, lower, upper)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel, iterations=2)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel, iterations=1)
+        contour = largest_contour(mask)
+        area = cv2.contourArea(contour) if contour is not None else 0
+        if area > best_area:
+            best_area = area
+            best_mask = mask
+    return best_mask
 
 
 def largest_contour(mask):
@@ -2588,7 +2604,8 @@ def filter_contours(ball_mask, table_quad, cp, hsv_image=None):
         x, y, bw, bh = cv2.boundingRect(cnt)
         bcx, bcy = x + bw // 2, y + bh // 2
 
-        _, expected_diameter = get_expected_ball_area(bcx, bcy, table_quad)
+        expected_area, expected_diameter = get_expected_ball_area(bcx, bcy, table_quad)
+        area_scale = expected_area / REFERENCE_BALL_AREA
         edge_dist = cv2.pointPolygonTest(table_poly, (float(bcx), float(bcy)), True)
         if pocket_centers:
             min_pocket_dist = min(
@@ -2605,10 +2622,10 @@ def filter_contours(ball_mask, table_quad, cp, hsv_image=None):
             rejected.append((x, y, bw, bh, f"edge={edge_dist:.1f}"))
             continue
 
-        if area < cp["min_abs_area"]:
+        if area < cp["min_abs_area"] * area_scale:
             rejected.append((x, y, bw, bh, "tiny"))
             continue
-        if area > cp["area_max"]:
+        if area > cp["area_max"] * area_scale:
             rejected.append((x, y, bw, bh, f"area large {area:.0f}"))
             continue
 
@@ -2622,7 +2639,6 @@ def filter_contours(ball_mask, table_quad, cp, hsv_image=None):
             rejected.append((x, y, bw, bh, f"circ={circularity:.2f}"))
             continue
 
-        expected_area, _ = get_expected_ball_area(bcx, bcy, table_quad)
         area_ratio = area / max(expected_area, 1.0)
         if (
             edge_dist < expected_diameter * EDGE_FRAGMENT_REJECT_FACTOR
@@ -2685,6 +2701,10 @@ ERODE_TABLE    = 3
 MORPH_KERNEL   = 3
 AREA_MIN       = 271
 AREA_MAX       = 9724
+# Expected ball contour area (px^2) on the reference resolution AREA_MIN/AREA_MAX were
+# tuned for (~1920x1080 development_set images). Used to rescale those absolute
+# thresholds for images of other resolutions via get_expected_ball_area().
+REFERENCE_BALL_AREA = 4203.0
 CIRCULARITY_MIN= 24
 ASPECT_MIN     = 47
 ASPECT_MAX     = 201
@@ -3278,9 +3298,9 @@ def summarize_ball_roi(roi):
         return None
 
     hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
-    lab = cv2.cvtColor(roi, cv2.COLOR_BGR2LAB) # NOVO: Espaço LAB
-    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY) # NOVO
-    edges = cv2.Canny(gray, 40, 120) # NOVO: Arestas
+    lab = cv2.cvtColor(roi, cv2.COLOR_BGR2LAB)  # LAB color space
+    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+    edges = cv2.Canny(gray, 40, 120)  # Edge cue for striped vs solid reasoning
 
     region_data = {}
     masks = {
@@ -3561,10 +3581,10 @@ def classify_solid_striped(features):
 
     edge_dens = features.get("edge_density", 0.0)
     
-    # Se tem muitas arestas, forçamos Striped
+    # Strong edge density usually indicates a striped ball.
     if edge_dens > STRIPED_EDGE_THRESHOLD:
         return "Striped", min(1.0, confidence + 0.3), score + 2.0
-    # Se for super lisa (quase sem arestas), forçamos Solid
+    # Very smooth crops are more likely to be solid balls.
     elif edge_dens < SOLID_EDGE_THRESHOLD:
         return "Solid", min(1.0, confidence + 0.3), score - 2.0
 
@@ -3946,6 +3966,7 @@ def load_coco_annotations(coco_json_path):
             "width": img["width"],
             "height": img["height"],
             "roboflow_filename": img["file_name"],
+            "source": img.get("extra", {}).get("source", "unknown"),
         }
 
     annotations = {}
@@ -3976,6 +3997,18 @@ def get_gt_boxes_for_image(image_filename, coco_images, coco_annotations):
 
     image_id = coco_images[original_base]["id"]
     return list(coco_annotations.get(image_id, []))
+
+
+def get_image_source(image_filename, coco_images):
+    """Return the dataset source tag ('extra.source') for an image, if any."""
+    fname_no_ext = os.path.splitext(image_filename)[0]
+    if ".rf." in fname_no_ext:
+        original_base = fname_no_ext.split(".rf.")[0].replace("_png", "")
+    else:
+        original_base = fname_no_ext.split("_")[0]
+
+    entry = coco_images.get(original_base)
+    return entry["source"] if entry else "unknown"
 
 
 def compute_iou(box_a, box_b):
@@ -4270,6 +4303,19 @@ def evaluate_professor_image(image_path, gt_boxes_info, debug_dir, iou_threshold
     }
 
 
+def compute_professor_metrics(stats):
+    """Aggregate per-image professor-style stats into summary metrics."""
+    n_images = len(stats)
+    return {
+        "ball_count_mae": sum(item["count_abs_error"] for item in stats) / n_images,
+        "ball_count_accuracy": sum(item["count_correct"] for item in stats) / n_images,
+        "bbox_detection_iou": sum(item["bbox_iou"] for item in stats) / n_images,
+        "avg_undetected": sum(item["undetected_pct"] for item in stats) / n_images,
+        "avg_correct": sum(item["correct_pct"] for item in stats) / n_images,
+        "avg_incorrect": sum(item["incorrect_pct"] for item in stats) / n_images,
+    }
+
+
 def run_professor_metrics(args):
     """Run professor-style metrics from inside this file."""
     ensure_dir(args.debug_dir)
@@ -4283,30 +4329,22 @@ def run_professor_metrics(args):
         gt_boxes_info = get_gt_boxes_for_image(os.path.basename(image_path), coco_images, coco_annotations)
         if not gt_boxes_info:
             continue
-        stats.append(
-            evaluate_professor_image(
-                image_path,
-                gt_boxes_info,
-                args.debug_dir,
-                args.iou_threshold,
-                args.class_mode,
-                args.iou_average,
-                args.verbose,
-            )
+        item = evaluate_professor_image(
+            image_path,
+            gt_boxes_info,
+            args.debug_dir,
+            args.iou_threshold,
+            args.class_mode,
+            args.iou_average,
+            args.verbose,
         )
+        item["source"] = get_image_source(os.path.basename(image_path), coco_images)
+        stats.append(item)
 
     if not stats:
         raise SystemExit("No images were evaluated.")
 
-    n_images = len(stats)
-    metrics = {
-        "ball_count_mae": sum(item["count_abs_error"] for item in stats) / n_images,
-        "ball_count_accuracy": sum(item["count_correct"] for item in stats) / n_images,
-        "bbox_detection_iou": sum(item["bbox_iou"] for item in stats) / n_images,
-        "avg_undetected": sum(item["undetected_pct"] for item in stats) / n_images,
-        "avg_correct": sum(item["correct_pct"] for item in stats) / n_images,
-        "avg_incorrect": sum(item["incorrect_pct"] for item in stats) / n_images,
-    }
+    metrics = compute_professor_metrics(stats)
 
     print(f"Ball Count MAE:  {metrics['ball_count_mae']:.4f}")
     print(f"Ball Count Accuracy:  {metrics['ball_count_accuracy']:.4f}")
@@ -4314,6 +4352,35 @@ def run_professor_metrics(args):
     print(f"Average % of undetected balls: {metrics['avg_undetected']}")
     print(f"Average % of correctly classified balls:  {metrics['avg_correct']:.4f}")
     print(f"Average % of incorrectly classified balls:  {metrics['avg_incorrect']:.4f}")
+
+    sources = sorted(set(item["source"] for item in stats))
+    if len(sources) > 1:
+        print("\nBreakdown by dataset source")
+        print("-" * 90)
+        header = f"{'Metric':<45}" + "".join(f"{source:>15}" for source in sources)
+        print(header)
+        print("-" * 90)
+        per_source_metrics = {
+            source: compute_professor_metrics([item for item in stats if item["source"] == source])
+            for source in sources
+        }
+        labels = {
+            "ball_count_mae": "Ball Count MAE",
+            "ball_count_accuracy": "Ball Count Accuracy",
+            "bbox_detection_iou": "BBox Detection IOU",
+            "avg_undetected": "Average % of undetected balls",
+            "avg_correct": "Average % of correctly classified balls",
+            "avg_incorrect": "Average % of incorrectly classified balls",
+        }
+        for key, label in labels.items():
+            row = f"{label:<45}"
+            for source in sources:
+                row += f"{per_source_metrics[source][key]:>15.4f}"
+            print(row)
+        counts_row = f"{'Image count':<45}"
+        for source in sources:
+            counts_row += f"{sum(1 for item in stats if item['source'] == source):>15d}"
+        print(counts_row)
 
     if args.compare_baseline:
         labels = {

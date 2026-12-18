@@ -1,0 +1,13 @@
+train: ../train/images
+val: ../valid/images
+test: ../test/images
+
+nc: 12
+names: ['Break', 'Cue_Ball', 'Eight', 'Five', 'Four', 'Nine', 'Object_Ball', 'One', 'Seven', 'Six', 'Three', 'Two']
+
+roboflow:
+  workspace: rafaels-workspace-szpuo
+  project: pool-billiard-pghov
+  version: dataset
+  license: CC BY 4.0
+  url: https://universe.roboflow.com/rafaels-workspace-szpuo/pool-billiard-pghov/dataset/dataset

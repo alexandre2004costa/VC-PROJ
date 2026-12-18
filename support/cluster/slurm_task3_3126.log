@@ -1,0 +1,95 @@
+==========================================================
+ TAREFA 3 SUPREMA: SELF-SUPERVISED CONTRASTIVE RETRIEVAL 
+==========================================================
+
+Dispositivo de hardware ativo: cuda:0
+
+--- Iniciando Tarefa de Pretexto: Treino Contrastivo (15 Épocas) ---
+Época [1/15] | InfoNCE Loss Médio: 1.1962
+Época [2/15] | InfoNCE Loss Médio: 0.4327
+Época [3/15] | InfoNCE Loss Médio: 0.3326
+Época [4/15] | InfoNCE Loss Médio: 0.2479
+Época [5/15] | InfoNCE Loss Médio: 0.2191
+Época [6/15] | InfoNCE Loss Médio: 0.1654
+Época [7/15] | InfoNCE Loss Médio: 0.1631
+Época [8/15] | InfoNCE Loss Médio: 0.1489
+Época [9/15] | InfoNCE Loss Médio: 0.1631
+Época [10/15] | InfoNCE Loss Médio: 0.1071
+Época [11/15] | InfoNCE Loss Médio: 0.1433
+Época [12/15] | InfoNCE Loss Médio: 0.1392
+Época [13/15] | InfoNCE Loss Médio: 0.0931
+Época [14/15] | InfoNCE Loss Médio: 0.1064
+Época [15/15] | InfoNCE Loss Médio: 0.1026
+Pretext Task concluída! Modelo contrastivo gravado em: output/task3_contrastive/best_contrastive_encoder.pth
+[RETRIEVAL] A extrair embeddings calibrados de 630 imagens de treino...
+
+[RETRIEVAL] Encontradas 65 imagens de teste para Procura Semântica.
+
+A executar a Procura por Vizinhos Mais Próximos no Espaço Latente...
+Query: ext1_2_sct-mon1_170x250_850x560_png.rf.nwUtnz5bcSfCEzvxf6ps.png -> Match Perfeito Treino: ext1_11_sct-mon1_170x250_850x560_png.rf.Fvo3iBtCNhHzzODR131y.png | Distância Cosseno: 0.0487
+Query: ext1_34_sct-mon1_170x250_850x560_png.rf.w3rbOE5JIHSuVoCqtPbF.png -> Match Perfeito Treino: ext1_21_sct-mon1_170x250_850x560_png.rf.90iL6TbCUzOnpKWYdxga.png | Distância Cosseno: 0.0753
+Query: ext1_39_sct-mon1_170x250_850x560_png.rf.s20AhMfPufk5wUori3Vx.png -> Match Perfeito Treino: ext1_40_sct-mon1_170x250_850x560_png.rf.W94BCkVCBJVs2a4YxIXi.png | Distância Cosseno: 0.0003
+Query: ext1_456_sct-mon1_170x250_850x560_png.rf.XTzeuFI8rj2dUfgTq1xj.png -> Match Perfeito Treino: ext1_215_sct-mon1_170x250_850x560_png.rf.b5AhZr9SEaY4EVMkTnUR.png | Distância Cosseno: 0.1428
+Query: ext1_457_sct-mon1_170x250_850x560_png.rf.HRtThmBJ7nO2AfYKOOC6.png -> Match Perfeito Treino: ext1_81_sct-mon1_170x250_850x560_png.rf.2rGUB6H7xblMOiWxNDoT.png | Distância Cosseno: 0.0774
+Query: ext1_458_sct-mon1_170x250_850x560_png.rf.a90eOQ4i3YsnidXrRXUx.png -> Match Perfeito Treino: ext1_458_sct-mon1_170x250_850x560_png.rf.pJHTa8X5vaMNhoF0QiSV.png | Distância Cosseno: 0.0000
+Query: ext1_459_sct-mon1_170x250_850x560_png.rf.WPX2NC80c50mCZ6Cq00N.png -> Match Perfeito Treino: ext1_459_sct-mon1_170x250_850x560_png.rf.LaFllIjkCAxrXqaFoXIc.png | Distância Cosseno: 0.0000
+Query: ext1_460_sct-mon1_170x250_850x560_png.rf.pd44pmWGKLDTKqmel5oy.png -> Match Perfeito Treino: ext1_459_sct-mon1_170x250_850x560_png.rf.LaFllIjkCAxrXqaFoXIc.png | Distância Cosseno: 0.0484
+Query: ext1_461_sct-mon1_170x250_850x560_png.rf.D7juWAX9LM5s1jrtbdKh.png -> Match Perfeito Treino: ext1_462_sct-mon1_170x250_850x560_png.rf.mcef6HlUdrIFm1YjCq5h.png | Distância Cosseno: 0.0930
+Query: ext1_464_sct-mon1_170x250_850x560_png.rf.6pgmNhI7vjgFrFV3rdOt.png -> Match Perfeito Treino: ext1_464_sct-mon1_170x250_850x560_png.rf.QvTLSC9XpARmRCm2iLls.png | Distância Cosseno: 0.0000
+Query: ext1_465_sct-mon1_170x250_850x560_png.rf.op2igeIoLMFcRay1y1Xu.png -> Match Perfeito Treino: ext1_463_sct-mon1_170x250_850x560_png.rf.yP6yru2ulkpT0L8ECNxl.png | Distância Cosseno: 0.0313
+Query: ext1_466_sct-mon1_170x250_850x560_png.rf.zOXhTbfhiWV3WosXcVKM.png -> Match Perfeito Treino: ext1_464_sct-mon1_170x250_850x560_png.rf.QvTLSC9XpARmRCm2iLls.png | Distância Cosseno: 0.0771
+Query: ext1_467_sct-mon1_170x250_850x560_png.rf.hwXXDEL7ShthwAbUxB89.png -> Match Perfeito Treino: ext1_467_sct-mon1_170x250_850x560_png.rf.bpa4A2DyIo9Ue7Z9BI0c.png | Distância Cosseno: 0.0000
+Query: ext1_470_sct-mon1_170x250_850x560_png.rf.Z1VEj4WyyB2yvC8SV3rR.png -> Match Perfeito Treino: ext1_476_sct-mon1_170x250_850x560_png.rf.2amwPlwzcolqB65s35MF.png | Distância Cosseno: 0.0822
+Query: ext1_471_sct-mon1_170x250_850x560_png.rf.pQ3mcu0Fa9oT2KVSY51q.png -> Match Perfeito Treino: ext1_471_sct-mon1_170x250_850x560_png.rf.Rzl02g7HcZJGuOkgx2ju.png | Distância Cosseno: 0.0000
+Query: ext1_472_sct-mon1_170x250_850x560_png.rf.gvPbDpz7KJNDoF1kF1ZF.png -> Match Perfeito Treino: ext1_472_sct-mon1_170x250_850x560_png.rf.MjxPUuGl5VyItXD8NphS.png | Distância Cosseno: 0.0000
+Query: ext1_474_sct-mon1_170x250_850x560_png.rf.Pue6jNEN7GlGh1ur4M3D.png -> Match Perfeito Treino: ext1_473_sct-mon1_170x250_850x560_png.rf.jiZzBD4I4Zqqhcuc1hRm.png | Distância Cosseno: 0.0029
+Query: ext1_477_sct-mon1_170x250_850x560_png.rf.oA0KMUWeCzYStuuxWUse.png -> Match Perfeito Treino: ext1_477_sct-mon1_170x250_850x560_png.rf.zPQ9oHC8y0IJdF7cnEpf.png | Distância Cosseno: 0.0000
+Query: ext1_478_sct-mon1_170x250_850x560_png.rf.Y24duVlJGiHMnWmserB8.png -> Match Perfeito Treino: ext1_478_sct-mon1_170x250_850x560_png.rf.Ks0KwxEixHQZgWIGNF5u.png | Distância Cosseno: 0.0000
+Query: ext1_479_sct-mon1_170x250_850x560_png.rf.8llViGXSvPJNKranet6A.png -> Match Perfeito Treino: ext1_479_sct-mon1_170x250_850x560_png.rf.E1vS581z1wzacq8eMLB9.png | Distância Cosseno: 0.0000
+Query: ext1_480_sct-mon1_170x250_850x560_png.rf.NvfG78rcPGYWwyR1Y0kB.png -> Match Perfeito Treino: ext1_471_sct-mon1_170x250_850x560_png.rf.Rzl02g7HcZJGuOkgx2ju.png | Distância Cosseno: 0.1290
+Query: ext1_482_sct-mon1_170x250_850x560_png.rf.eZx5kvIUnYonex5dmeRR.png -> Match Perfeito Treino: ext1_482_sct-mon1_170x250_850x560_png.rf.iuzA1bK2fiGj1ZumAExd.png | Distância Cosseno: 0.0000
+Query: ext1_483_sct-mon1_170x250_850x560_png.rf.owaluBGG1ul5tcRYsHBp.png -> Match Perfeito Treino: ext1_473_sct-mon1_170x250_850x560_png.rf.jiZzBD4I4Zqqhcuc1hRm.png | Distância Cosseno: 0.1001
+Query: ext1_484_sct-mon1_170x250_850x560_png.rf.ecEbC4XPhi4xIEHTrk4H.png -> Match Perfeito Treino: ext1_484_sct-mon1_170x250_850x560_png.rf.4CqA4qseuj281M6LdoXU.png | Distância Cosseno: 0.0000
+Query: ext1_485_sct-mon1_170x250_850x560_png.rf.8zvSmDGoZdt3RUA9XMaQ.png -> Match Perfeito Treino: ext1_485_sct-mon1_170x250_850x560_png.rf.VZgMiVys6kOtvmd7itY3.png | Distância Cosseno: 0.0000
+Query: ext1_486_sct-mon1_170x250_850x560_png.rf.Q1YcbPDt4KIGwZHitorJ.png -> Match Perfeito Treino: ext1_486_sct-mon1_170x250_850x560_png.rf.VpoSsf7VJk7zLvYtm7b4.png | Distância Cosseno: 0.0000
+Query: ext1_487_sct-mon1_170x250_850x560_png.rf.T6ycqtZhgCcSa71Pcr2p.png -> Match Perfeito Treino: ext1_487_sct-mon1_170x250_850x560_png.rf.udMjei95M7V9H58Pc0tV.png | Distância Cosseno: 0.0000
+Query: ext1_488_sct-mon1_170x250_850x560_png.rf.5P0lGSuGmWsw6pNJ8x5B.png -> Match Perfeito Treino: ext1_487_sct-mon1_170x250_850x560_png.rf.udMjei95M7V9H58Pc0tV.png | Distância Cosseno: 0.0017
+Query: ext1_490_sct-mon1_170x250_850x560_png.rf.q9AGb544aooyLNhj9dqx.png -> Match Perfeito Treino: ext1_490_sct-mon1_170x250_850x560_png.rf.br7ZIEfjN5L9GTJEc6Y5.png | Distância Cosseno: 0.0000
+Query: ext1_493_sct-mon1_170x250_850x560_png.rf.rBs2E53BRA20t8zJSa4d.png -> Match Perfeito Treino: ext1_493_sct-mon1_170x250_850x560_png.rf.AXL1Y2PHc1qptgoHIo2n.png | Distância Cosseno: 0.0000
+Query: ext1_497_sct-mon1_170x250_850x560_png.rf.UNj3OoC167gxZYRwrOeo.png -> Match Perfeito Treino: ext1_260_sct-mon1_170x250_850x560_png.rf.13MmFT6P4FyFRil8On69.png | Distância Cosseno: 0.1352
+Query: ext1_75_sct-mon1_170x250_850x560_png.rf.rn9LEL2t4u4BADSs5p8V.png -> Match Perfeito Treino: ext1_74_sct-mon1_170x250_850x560_png.rf.T4Js6X3BC3XO6S6nYsqJ.png | Distância Cosseno: 0.0021
+Query: ext1_q30_sct-mon1_170x250_850x560_png.rf.6YZtAe2ZYpAf65Z3PmoF.png -> Match Perfeito Treino: ext1_q31_sct-mon1_170x250_850x560_png.rf.BMs9T4FXW16QKyYNv3p0.png | Distância Cosseno: 0.0141
+Query: ext1_q32_sct-mon1_170x250_850x560_png.rf.hZmW3XRbpCTEeFsdRRCD.png -> Match Perfeito Treino: ext1_q31_sct-mon1_170x250_850x560_png.rf.BMs9T4FXW16QKyYNv3p0.png | Distância Cosseno: 0.0148
+Query: ext1_q37_sct-mon1_170x250_850x560_png.rf.OEAEic7wVgH5W2F6WNOe.png -> Match Perfeito Treino: ext1_q33_sct-mon1_170x250_850x560_png.rf.F0q3pjdsuLJEHiO0fBw2.png | Distância Cosseno: 0.0230
+Query: ext1_q39_sct-mon1_170x250_850x560_png.rf.Ndxie1yIF1tiVaFoA3uB.png -> Match Perfeito Treino: ext1_q33_sct-mon1_170x250_850x560_png.rf.F0q3pjdsuLJEHiO0fBw2.png | Distância Cosseno: 0.0284
+Query: ext1_q47_sct-mon1_170x250_850x560_png.rf.Q5Tg2exkCR30eFnxxOvb.png -> Match Perfeito Treino: ext1_q46_sct-mon1_170x250_850x560_png.rf.0JXtLqfi53caogqQhHBS.png | Distância Cosseno: 0.0156
+Query: ext1_q48_sct-mon1_170x250_850x560_png.rf.bKWBOaa9iucg6gTrpGvX.png -> Match Perfeito Treino: ext1_q49_sct-mon1_170x250_850x560_png.rf.3kqmC2Wg6l0m5HGn4IzJ.png | Distância Cosseno: 0.0054
+Query: ext1_q55_sct-mon1_170x250_850x560_png.rf.f05gtyX5pg1CbjeanGLw.png -> Match Perfeito Treino: ext1_q56_sct-mon1_170x250_850x560_png.rf.bRP8gv5eQsOszn4iW7bP.png | Distância Cosseno: 0.0040
+Query: ext1_q57_sct-mon1_170x250_850x560_png.rf.l6bZu1fhttHxf31oGCiS.png -> Match Perfeito Treino: ext1_q56_sct-mon1_170x250_850x560_png.rf.bRP8gv5eQsOszn4iW7bP.png | Distância Cosseno: 0.0188
+Query: ext1_q58_sct-mon1_170x250_850x560_png.rf.9nfinPQs6mWxJRxdAUpQ.png -> Match Perfeito Treino: ext1_q59_sct-mon1_170x250_850x560_png.rf.Cq02LNqT0VhqY9yNirEJ.png | Distância Cosseno: 0.0039
+Query: ext1_q64_sct-mon1_170x250_850x560_png.rf.xvyv1fUxZpkwxu3ddGpC.png -> Match Perfeito Treino: ext1_q68_sct-mon1_170x250_850x560_png.rf.Rtt5wIrpwzl1wfYoi9Ee.png | Distância Cosseno: 0.0060
+Query: ext1_q69_sct-mon1_170x250_850x560_png.rf.zYhBdQ2ABzJ8EOzl82qh.png -> Match Perfeito Treino: ext1_q68_sct-mon1_170x250_850x560_png.rf.Rtt5wIrpwzl1wfYoi9Ee.png | Distância Cosseno: 0.0066
+Query: ext1_q86_sct-mon1_170x250_850x560_png.rf.hcNlXrPu4JemsTIzAKmf.png -> Match Perfeito Treino: ext1_q84_sct-mon1_170x250_850x560_png.rf.40E5kaT72Vul4GUNt4YK.png | Distância Cosseno: 0.0060
+Query: ext1_q87_sct-mon1_170x250_850x560_png.rf.qLvXtcA9XIoxFasWqeUo.png -> Match Perfeito Treino: ext1_q84_sct-mon1_170x250_850x560_png.rf.40E5kaT72Vul4GUNt4YK.png | Distância Cosseno: 0.0153
+Query: princ_101_png.rf.tfAenpYcNkXkHIl4kiZV.png -> Match Perfeito Treino: princ_102_png.rf.PT7bd5BpRVNfZd2lzeqG.png | Distância Cosseno: 0.1164
+Query: princ_121_png.rf.cW14aof6FrfAYkarhO9A.png -> Match Perfeito Treino: princ_123_png.rf.keJMDWEsbP7KS02cRgmC.png | Distância Cosseno: 0.0435
+Query: princ_126_png.rf.FM4ynpzWq3kAweO4Ld0x.png -> Match Perfeito Treino: princ_142_png.rf.svzdhrJ4dt0n5REl8yLF.png | Distância Cosseno: 0.0832
+Query: princ_137_png.rf.KIVuck6wvL2hZbWlerBJ.png -> Match Perfeito Treino: princ_19t_png.rf.kv2lRkYP4pke5n2PTDOT.png | Distância Cosseno: 0.0691
+Query: princ_14_png.rf.mVl29q8sWv6z8bO8lHho.png -> Match Perfeito Treino: princ_12_png.rf.JkrGEs7ILa0J5ileofXp.png | Distância Cosseno: 0.0525
+Query: princ_155_png.rf.AITFg2QZc1Y3EXwxEcBL.png -> Match Perfeito Treino: princ_6f_png.rf.yhW8lYAAjid7YPsxGabP.png | Distância Cosseno: 0.0391
+Query: princ_165_png.rf.zlZvvbwhzQ8A2T0HKyam.png -> Match Perfeito Treino: princ_166_png.rf.Fv1YQjr863RlVqYGJxIV.png | Distância Cosseno: 0.0603
+Query: princ_167_png.rf.TpsDqX7TbFHLOcGAJSky.png -> Match Perfeito Treino: princ_4a_png.rf.Rc4ZXC73LDjrPzzKaI3U.png | Distância Cosseno: 0.0475
+Query: princ_173_png.rf.e7laEzcXeToGItonYgp8.png -> Match Perfeito Treino: princ_178_png.rf.oENhH6w30AXwOEtKC2jj.png | Distância Cosseno: 0.0552
+Query: princ_191_png.rf.iWZNhOCRD2r8aNgWyaOg.png -> Match Perfeito Treino: princ_192_png.rf.dIb5MAiD36ivYrPPSAPk.png | Distância Cosseno: 0.0702
+Query: princ_193_png.rf.Nnu5EaN23fqKlKCiMooy.png -> Match Perfeito Treino: princ_190_png.rf.kelrcqQ9FuBJ5sK5XbbO.png | Distância Cosseno: 0.1557
+Query: princ_22_png.rf.Fts9AOMLnzagoa5xVYRb.png -> Match Perfeito Treino: princ_25_png.rf.Z9BegGRzoU5loyMPAKDp.png | Distância Cosseno: 0.0894
+Query: princ_35_png.rf.SbXrRYjlrGGmHbsMwKJ2.png -> Match Perfeito Treino: princ_20_png.rf.3KPzSSVc99U4tiEJYIQd.png | Distância Cosseno: 0.0813
+Query: princ_37_png.rf.6tPwcX6GDnhyFpMrde9N.png -> Match Perfeito Treino: princ_39_png.rf.lRdVTJNJH186VbjZHwMk.png | Distância Cosseno: 0.0201
+Query: princ_54_png.rf.lEogGFkFbKSEVG5i5Xdd.png -> Match Perfeito Treino: princ_56_png.rf.TZMhzHqwDcqSo61oswoP.png | Distância Cosseno: 0.0001
+Query: princ_66_png.rf.huvj3NTKdteGM8Xp4GFI.png -> Match Perfeito Treino: princ_60_png.rf.9NUA8EI6GdF4myfcDMW5.png | Distância Cosseno: 0.1080
+Query: princ_69_png.rf.fO5RcC0oG0kTVXK1b9YS.png -> Match Perfeito Treino: princ_61_png.rf.Cq8h2eti5e5ONtk6qw4B.png | Distância Cosseno: 0.0298
+Query: princ_6_png.rf.5m1GzrbwfIydRS9OECoz.png -> Match Perfeito Treino: princ_95_png.rf.5w1dgpb1rJseizBb3l2e.png | Distância Cosseno: 0.1219
+Query: princ_70_png.rf.owwwIph7PQTQnmpUGkZE.png -> Match Perfeito Treino: princ_68_png.rf.Pvqp2Fn18J49vQOOvTqg.png | Distância Cosseno: 0.1183
+Query: princ_79_png.rf.jAbBI2ezUZygmfuEOcXi.png -> Match Perfeito Treino: ext1_q42_sct-mon1_170x250_850x560_png.rf.ZMngZHN9jQ7BWymcwvFn.png | Distância Cosseno: 0.1702
+
+Avaliação Qualitativa concluída! Gráficos gravados na pasta: eval_output/task3_retrieval_contrastive/
