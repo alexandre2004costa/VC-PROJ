@@ -7,3 +7,7 @@ Pillow
 torch
 torchvision
 ultralytics
+scipy
+
+# Only needed for experiments/tuning
+optuna

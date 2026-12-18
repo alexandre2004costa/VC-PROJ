@@ -1,0 +1,44 @@
+{
+  "title": "8-Ball Pool Vision",
+  "tagline": "Reading a pool table from a single broadcast frame: finding and classifying the balls, counting them, and retrieving tables with a similar layout.",
+  "year": 2026,
+  "context": "University course (FEUP, MIA – Computer Vision, VC)",
+  "team": [
+    { "name": "Alexandre Costa", "role": "Table detection and perspective warp, ball segmentation, parameter tuning, Task 2 experiments, Task 3 detection, report" },
+    { "name": "Filipa Geraldes", "role": "Ball detection and family classification, evaluation metrics, first counting models, Task 3 retrieval, code structure" },
+    { "name": "Rafael Novais", "role": "Parameter tuning, two-stage YOLO + ResNet18 approach, contrastive retrieval" }
+  ],
+  "myRole": "Worked mainly on table detection and the perspective warp, parameter tuning, the CNN counting experiments and the deep-learning detection task.",
+  "tags": ["computer-vision", "deep-learning", "object-detection", "python", "university"],
+  "tech": ["Python", "OpenCV", "PyTorch", "torchvision", "Ultralytics YOLOv8", "Optuna", "NumPy", "pandas"],
+  "highlights": [
+    "Classical OpenCV detector reaches 0.957 localization F1 and 0.898 family F1 on its 50-image development set, with no training",
+    "Handles front, top and diagonal camera views and warps each table to a top view",
+    "Two-stage YOLOv8s + ResNet18 detector reaches 0.979 localization F1 and a count error of 0.31 balls on 49 validation images",
+    "Four CNN counters compared under the same protocol; ResNet18 cuts the count error from 2.63 to 1.44 balls",
+    "Retrieval by predicted ball layout matches the reference ranking's top result for 53% of queries, against 8% for image appearance"
+  ],
+  "media": {
+    "hero": "media/hero.gif",
+    "thumbnail": "media/thumbnail.png",
+    "screenshots": [
+      "media/screenshots/01-diagonal-view.png",
+      "media/screenshots/02-front-view.png",
+      "media/screenshots/03-top-view.png",
+      "media/screenshots/04-table-edges.png",
+      "media/screenshots/05-warped-table.png",
+      "media/screenshots/06-ball-mask.png",
+      "media/screenshots/07-two-stage-detection.png",
+      "media/diagrams/pipeline.png",
+      "media/diagrams/counting-results.png",
+      "media/diagrams/retrieval-results.png"
+    ],
+    "clips": []
+  },
+  "links": {
+    "repo": "https://github.com/alexandre2004costa/VC-PROJ",
+    "video": "",
+    "demo": "",
+    "report": "report.pdf"
+  }
+}
